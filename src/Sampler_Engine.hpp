@@ -11,6 +11,10 @@ struct Grain {
     uint32_t startSample = 0;
     float currentOffset = 0.0f;     // CHANGED: From uint32_t to float to prevent pitch truncation
     uint32_t durationSamples = 0;
+    uint32_t ageSamples = 0;        // Output time, independent of pitch/read offset
+    uint32_t regionStart = 0;
+    uint32_t regionEnd = 0;         // Exclusive; latched when the grain is spawned
+    float regionInvLength = 0.0f;
     float playbackSpeed = 1.0f;
     bool active = false;
 };
@@ -98,6 +102,7 @@ struct SamplerVoice {
     static constexpr int MAX_GRAINS = 16; // Pre-allocated pool to prevent real-time heap allocation
     Grain grainPool[MAX_GRAINS];
     uint32_t samplesSinceLastGrain = 0;
+    int lastAlgorithm = -1; // Clear the bounded grain pool when leaving Grain
 
     // Interface Functions
     void Trigger(const int16_t* buffer, uint32_t length, float pitchCoarse, float pitchFine, int depth, int time, int velocity, bool isSeq = false, int noteLength = 0, int sliceIdx = -1);
@@ -114,6 +119,22 @@ private:
 // Global polyphonic array of Sampler voices expanded to 4-voice polyphony
 extern SamplerVoice g_samplerVoices[8][4];
 extern int g_samplerVoiceIndex[8];
+
+// Call only while audio is paused and before replacing or clearing the asset.
+// Voices retain a pointer to the asset at trigger time, independently of the
+// currently selected track/slot, so match the old buffer itself.
+inline void InvalidateSamplerVoicesUsingBuffer(const int16_t* buffer) {
+    if (!buffer) return;
+    for (auto& trackVoices : g_samplerVoices) {
+        for (SamplerVoice& voice : trackVoices) {
+            if (voice.sampleBuffer != buffer) continue;
+            for (const Grain& grain : voice.grainPool) {
+                if (grain.active) --g_globalActiveGrains;
+            }
+            voice = SamplerVoice{};
+        }
+    }
+}
 
 // Public look-up helper for the diagnostics page
 bool IsSamplerVoiceActive(int trackIdx, int voiceIdx);

@@ -128,6 +128,7 @@ void ParseAndDrawNote(const char* note, int vel, bool forceVelocity, int x, int 
 void DrawTrigInBox(const char* trig, int retrig, int x, int y, Color color);
 void DrawSmoothWaveform(int morph, int x, int y, int w, int h, Color color);
 void DrawSourceWaveform(int morph, int x, int y, int w, int h, bool isSelected, Color color);
+void DrawCombWaveform(int fdbk, int lpf, int tone, int x, int y, int w, int h, bool isSelected, Color color);
 void DrawSlider(int val, int minVal, int maxVal, int x, int y, int w, bool isSelected, bool showValue, Color color);
 void DrawLevelBars(int val, int x, int y, int w, int h, bool isSelected, Color color);
 void DrawConcentricSquares(int val, int x, int y, int w, int h, bool isSelected, Color color);

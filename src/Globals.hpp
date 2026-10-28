@@ -64,6 +64,8 @@ extern Track tracks[8];
 // Per-track tape delay lines, kept alongside the tracks rather than inside them
 // so pattern data stays copyable and small.
 extern TapeBufferFX g_trackTapeFX[8];
+// Select the track insert without stopping or restarting the audio device.
+void SelectTrackFx(int trackIdx, int fxType);
 extern int synthMode;
 extern const char* menuFeedback;
 extern SampleAsset g_samplePool[16];
@@ -111,6 +113,8 @@ extern bool lfoPopupOpen;
 extern int lfoPopupLfoIdx;        // 0 = LFO 1, 1 = LFO 2
 extern int lfoPopupSlot;          // Active focused slot (0 to 2)
 extern int lfoPopupField;         // Active focused field (0 = Type, 1 = Track, 2 = Param, 3 = Depth)
+extern bool enginePopupOpen;
+extern int enginePopupCursor;     // 0..LOGICAL_ENGINE_COUNT-1
 extern int fileBrowserCursor;     // Index of selected file in load browser
 extern int saveSlotCursor;        // Index of selected slot in save selector (0..N-1)
 extern std::string g_typingBuffer;

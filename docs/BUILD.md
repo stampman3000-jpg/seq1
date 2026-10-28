@@ -137,7 +137,9 @@ DIAGNOSTICS** page shows audio CPU load, recent peak load (`PK`), callback
 deadline misses (`XR`), output level, limiter activity and active voice counts.
 For a basic validation, play a busy pattern for several minutes and confirm
 that audio is clean, peak CPU stays below 100%, and `XR` does not continue to
-increase.
+increase. Total CPU and `XR` time the complete callback. The V/I/FX section
+breakdown samples one frame per processing chunk and is an estimate; brief
+note-on spikes can be missed by that breakdown.
 
 ## Pi hardware and permissions
 

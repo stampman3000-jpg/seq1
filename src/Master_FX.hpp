@@ -13,9 +13,26 @@ struct StereoDelay {
     void process(float inL, float inR, float& outL, float& outR, float timeNorm, float feedbackNorm, int pingPong, float mixNorm, float sampleRate);
 };
 
-// Studio-grade Master Bus Glue Compressor with dynamic envelope tracking and parallel saturation
+// Parallel drum-punch bus: slow-attack compression + saturation on the SAT send.
+// Detector HPF, threshold, ratio and wet makeup are cached when controls change.
 struct GlueCompressor {
     float envelope = 0.0f;
+    float detectorLp = 0.0f;
+
+    float cachedDrive = -1.0f;
+    float cachedSym = -1.0f;
+    float cachedTight = -1.0f;
+    float cachedSampleRate = 0.0f;
+
+    float driveGain = 1.0f;
+    float dcOffset = 0.0f;
+    float threshold = 1.0f;
+    float ratio = 1.0f;
+    float makeup = 1.0f;
+    float attackCoef = 0.0f;
+    float releaseCoef = 0.0f;
+    float hpfAlpha = 0.0f;
+    bool compressOn = false;
 
     void process(float inL, float inR, float& outL, float& outR, float driveNorm, float symNorm, float tightNorm, float mixNorm, float sampleRate);
 };

@@ -24,6 +24,7 @@ void InitAudioEngine();
 void ShutdownAudioEngine();
 void PollUsbAudioDevice();          // UI thread: stop/reinit/start when SRC or USB engine changes
 void ToggleTrack8Usb();             // Shift+T on track 8
+void ApplyTrackLogicalEngine(int trackIdx, int leng);
 void RefreshUsbCaptureDevices();
 int GetUsbCaptureCount();
 int GetUsbCaptureIndex();
@@ -64,6 +65,9 @@ struct TrackVoiceMod {
     float vol2 = 0.0f;
     float fine1 = 0.0f;
     float fine2 = 0.0f;
+    float engineShape = 0.0f;
+    float engineMotion = 0.0f;
+    bool engineMotionActive = false;
     float sampStart = 0.0f;
     float granSize = 0.0f;
     float granDens = 0.0f;

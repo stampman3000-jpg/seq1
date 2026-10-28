@@ -4,6 +4,9 @@
 #include "Common.hpp"
 #include "Globals.hpp"
 #include "Chaos.hpp"
+#include "Prism_Engine.hpp"
+#include "Track_Insert_FX.hpp"
+#include "Latex_Engine.hpp"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -50,6 +53,12 @@ static ma_device g_audioDevice;
 static ma_context g_maContext;
 static bool g_audioInitialized = false;
 static bool g_maContextInit = false;
+// Remember attempted requests even when opening fails. Failure must not turn
+// the 60 Hz UI poll into a blocking audio-device retry loop.
+static bool g_audioRequestApplied = false;
+static bool g_audioRequestedDuplex = false;
+static int g_audioRequestedCapture = -1;
+static int g_audioRequestedListCount = -1;
 
 struct UsbCaptureDev {
     ma_device_id id;
@@ -112,7 +121,8 @@ static inline int GetParam(int stepVal, int trackVal) {
 
 static int SamplerSliceForNote(int trackIdx, int midiNote, const StepParams* sp) {
     const Track& trk = tracks[trackIdx];
-    int algo = sp ? GetParam(sp->algorithm, trk.algorithm) : trk.algorithm;
+    int algo = sp ? SanitizeAlgorithm(ENGINE_SAMPLER, GetParam(sp->algorithm, trk.algorithm))
+                 : SanitizeAlgorithm(ENGINE_SAMPLER, trk.algorithm);
     int sdiv = sp ? GetParam(sp->sliceDivisions, trk.sliceDivisions) : trk.sliceDivisions;
     if (trk.engineType == ENGINE_SAMPLER && algo == ALGO_SAMPLE && sdiv > 1)
         return SliceIndexFromMidi(midiNote, sdiv);
@@ -189,7 +199,7 @@ static float UsbProcess(int trackIdx, float inL, float inR) {
     return filtered * g_usbSmoothVol;
 }
 // Block-rate Global LFO phase generator engine
-static void UpdateGlobalLFOs() {
+static void UpdateGlobalLFOs(ma_uint32 chunkSize) {
     static uint32_t lfoRandSeed = 0x87654321u;
     static int lastStepIdx[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 
@@ -228,7 +238,7 @@ static void UpdateGlobalLFOs() {
         {
             float normSpeed = lfo1Speed / 99.0f;
             float lfoHz = 0.05f * powf(400.0f, normSpeed); // Exponential mapping: 0.05Hz to 20Hz
-            float phaseInc = (2.0f * 3.14159265f * lfoHz * 64.0f) / (float)g_sampleRate;
+            float phaseInc = (2.0f * 3.14159265f * lfoHz * (float)chunkSize) / (float)g_sampleRate;
 
             trk.lfo1Phase += phaseInc;
             bool wrapped = false;
@@ -274,7 +284,7 @@ static void UpdateGlobalLFOs() {
         {
             float normSpeed = lfo2Speed / 99.0f;
             float lfoHz = 0.05f * powf(400.0f, normSpeed); // Exponential mapping: 0.05Hz to 20Hz
-            float phaseInc = (2.0f * 3.14159265f * lfoHz * 64.0f) / (float)g_sampleRate;
+            float phaseInc = (2.0f * 3.14159265f * lfoHz * (float)chunkSize) / (float)g_sampleRate;
 
             trk.lfo2Phase += phaseInc;
             bool wrapped = false;
@@ -328,6 +338,13 @@ static inline float MapVolumeToGain(float volVal) {
 static float GetEnvTime(float val) {
     float norm = std::clamp(val, 0.0f, 99.0f) / 99.0f;
     return 0.0010f * powf(15000.0f, powf(norm, 1.5f));
+}
+
+// Perc uses the same 0..99 knobs on a drum-sized curve: about 3 ms at 20,
+// 65 ms at 65 and 600 ms at 99 (times to -60 dB for decay/release).
+static float GetPercEnvTime(float val) {
+    float norm = std::clamp(val, 0.0f, 99.0f) / 99.0f;
+    return 0.0005f * powf(1200.0f, powf(norm, 0.9f));
 }
 
 // Cubic soft-clipper shaper to create warm, sweltering saturated waveforms
@@ -386,6 +403,11 @@ static void AccumulateTrackVoiceMods() {
                     case DEST_VOLUME2:    d.vol2 += scaled99; break;
                     case DEST_FINE1:      d.fine1 += scaled99; break;
                     case DEST_FINE2:      d.fine2 += scaled99; break;
+                    case DEST_ENGINE_SHAPE:  d.engineShape += scaled99; break;
+                    case DEST_ENGINE_MOTION:
+                        d.engineMotion += scaled99;
+                        if (m.depth != 0) d.engineMotionActive = true;
+                        break;
                     case DEST_SAMP_POS:   d.morph1 += scaled99; break;
                     case DEST_SAMP_START: d.sampStart += scaled99; break;
                     case DEST_GRAN_SIZE:  d.granSize += scaled99; break;
@@ -461,6 +483,9 @@ struct SynthVoice {
     float modDecayOffset = 0.0f;
     float modFine1Offset = 0.0f;
     float modFine2Offset = 0.0f;
+    float modEngineShapeOffset = 0.0f;
+    float modEngineMotionOffset = 0.0f;
+    bool modEngineMotionActive = false;
 
     // Pitch Sweep Modulation States
     float pitchModFactor = 1.0f;
@@ -495,6 +520,99 @@ struct SynthVoice {
     // Feedback buffer for Operator 2 (Modulator self-feedback)
     float lastModOutput = 0.0f;
     float modFbHpState = 0.0f; // One-pole DC block on FM feedback
+
+    // Perc-only extension: independent inharmonic partial, cross-feedback and
+    // fold DC state. Fixed voice-local storage; other algorithms never read it.
+    float percMetalPhase = 0.0f;
+    float percBodyHistory = 0.0f;
+    float percFoldDc = 0.0f;
+    float percEdge = -1.0f;
+
+    // RUNG-only clocked logic. The independent seed does not consume draws
+    // from randomSeed, which protects the sound of all existing algorithms.
+    uint8_t rungBits = 0x96u;
+    uint32_t rungSeed = 0x6d2b79f5u;
+    float rungDac = 0.0f;
+    float rungFeedback = -1.0f;
+    float rungMemory = -1.0f;
+    float rungLogicDc = 0.0f;
+    float rungParamSlew = 0.004f;
+    float rungDacSlew = 0.012f;
+    float rungDcSlew = 0.001f;
+
+    // PRISM-only dezipper. Wave and bank share the existing morph slews.
+    float prismWarp = -1.0f;
+    float prismTravel = 2.0f;
+    float prismGrit = -1.0f;
+    float prismDc = 0.0f;
+
+    // LATEX borrows combBuf while selected; no other algorithm reads this.
+    Latex::State latex;
+
+    // One pitch-tracked comb, the Digitone Comb+ topology:
+    // y[n] = exciter + FDBK * lowpass(y[n - D]). Up to 1.36 s at 48 kHz.
+    static constexpr int kCombDelayMax = 65536;
+    float combBuf[kCombDelayMax] = {};
+    bool combBufferDirty = false;
+    int combWrite = 0;
+    float combLpState = 0.0f;
+    float combDc = 0.0f;
+    float combApState = 0.0f; // 1st-order Thiran fractional-delay state
+    int combDelayInt = 2;
+    float combThiranA = 0.0f;
+    float combExciteLp = 0.0f;
+    float combExciteLp2 = 0.0f;  // 2nd pole of pre-comb LP (warmth)
+    float combExciteHp = 0.0f;
+    float combExciteLpCoeff = 0.2f; // live coeff = lerp(floor, peak) * hammerFiltEnv
+    float combExciteLpFloor = 0.05f;
+    float combExciteLpPeak = 0.2f;
+    float combExciteHpCoeff = 0.01f;
+    float combLoopLpCoeff = 0.25f;
+    int combExciteCoeffCounter = 64;
+    int combSrrHoldLen = 1;
+    float combExciteGain = 1.0f;
+    float combFb = 0.9f;
+    float combHammerFiltEnv = 0.0f;  // 1→0 brightness sweep on the hammer LP
+    float combHammerFiltDec = 1.0f;  // per-sample multiply, from bottom DEC
+    float combDptAmt = 0.0f;         // cached DPT 0..1 (sweep depth + thump weight)
+    float combThumpEnv = 0.0f;       // short felt-thump envelope
+    float combThumpDec = 1.0f;
+    float combThumpLp = 0.0f;        // dark LP on the thump
+    float combThumpLpCoeff = 0.02f;
+    float srrHold = 0.0f;
+    int srrCount = 0;
+
+    void ResetComb() {
+        // Most engines never write this buffer. Avoid clearing 256 KiB at
+        // every fresh note for those voices, while retaining the same reset
+        // semantics for String/LATEX and engine switches.
+        if (combBufferDirty) {
+            memset(combBuf, 0, sizeof(combBuf));
+            combBufferDirty = false;
+        }
+        latex.Reset();
+        combWrite = 0;
+        combLpState = 0.0f;
+        combDc = 0.0f;
+        combApState = 0.0f;
+        combDelayInt = 2;
+        combThiranA = 0.0f;
+        combExciteLp = 0.0f;
+        combExciteLp2 = 0.0f;
+        combExciteHp = 0.0f;
+        combExciteCoeffCounter = 64;
+        combSrrHoldLen = 1;
+        combExciteGain = 1.0f;
+        combFb = 0.9f;
+        combHammerFiltEnv = 0.0f;
+        combHammerFiltDec = 1.0f;
+        combDptAmt = 0.0f;
+        combThumpEnv = 0.0f;
+        combThumpDec = 1.0f;
+        combThumpLp = 0.0f;
+        srrHold = 0.0f;
+        srrCount = 0;
+    }
     
     // Envelope 1 (Carrier / Osc 1)
     float envLevel1 = 0.0f;
@@ -529,7 +647,7 @@ struct SynthVoice {
         chokeVolume = 1.0f;
     }
     
-    void Trigger(float targetFreq, int depth, int time, int velocity, bool isSeq = false, int noteLength = 0, int glideTimeVal = 0) {
+    void Trigger(float targetFreq, int depth, int time, int velocity, bool isSeq = false, int noteLength = 0, int glideTimeVal = 0, bool percPitchSweep = false) {
             // --- FIXED ACID LEGATO GLIDE CHECK ---
             // A note is only legato if the voice is active AND currently making sound (not idle/silent)
             bool isLegato = active && (stage1 != ENV1_IDLE) && (glideTimeVal > 0);
@@ -571,6 +689,20 @@ struct SynthVoice {
             stage2 = ENV2_ATTACK;
             if (!wasSounding) {
                 lastModOutput = 0.0f; // Flush feedback buffer on note trigger
+                percMetalPhase = 0.0f;
+                percBodyHistory = 0.0f;
+                percFoldDc = 0.0f;
+                percEdge = -1.0f;
+                rungBits = 0x96u;
+                rungSeed = 0x6d2b79f5u;
+                rungDac = 0.0f;
+                rungFeedback = -1.0f;
+                rungMemory = -1.0f;
+                rungLogicDc = 0.0f;
+                prismWarp = -1.0f;
+                prismTravel = 2.0f;
+                prismGrit = -1.0f;
+                prismDc = 0.0f;
                 envLevel1 = 0.0f;
                 envLevel2 = 0.0f;
             }
@@ -583,13 +715,19 @@ struct SynthVoice {
         // Store voice trigger origin
         triggeredBySequencer = isSeq;
 
-        // Initialize Exponential Pitch Sweep (pd and st)
+        // Initialize the pitch drop once per trigger. Perc keeps the same PD
+        // depth (up to four octaves) but maps PT to a drum range: 3..300 ms.
         if (depth > 0) {
             float semitones = (depth / 99.0f) * 48.0f; // Clamps to up to +4 octaves
             pitchModFactor = powf(2.0f, semitones / 12.0f);
             
-            // Sweep decay duration (from 1ms up to 1.5 seconds)
-            float durationSec = 0.001f + (time / 99.0f) * 1.5f;
+            // Ordinary synth voices retain the existing 1 ms..1.5 s sweep.
+            float timeNorm = percPitchSweep
+                ? (std::clamp(time, 0, 99) / 99.0f)
+                : (time / 99.0f);
+            float durationSec = percPitchSweep
+                ? (0.003f + timeNorm * timeNorm * 0.297f)
+                : (0.001f + timeNorm * 1.5f);
             pitchDecayRate = expf(-6.9078f / (g_sampleRate * durationSec)); // Standard 60dB decay coefficient
         } else {
             pitchModFactor = 1.0f;
@@ -614,7 +752,14 @@ struct SynthVoice {
             osc1LPState = 0.0f;
             osc2LPState = 0.0f;
             modFbHpState = 0.0f;
+            ResetComb();
         }
+        // Force the Comb branch to refresh its cached filter coefficients.
+        combExciteCoeffCounter = 64;
+        // New hammer every note: bright→warm filter sweep + felt thump.
+        combHammerFiltEnv = 1.0f;
+        combThumpEnv = 1.0f;
+        combThumpLp = 0.0f;
 
         // Reset smooth state flags to trigger instant snapping on first process
         // frame. A sounding voice already has valid smoothed values, so let it
@@ -628,10 +773,17 @@ struct SynthVoice {
             smoothVol2 = -1.0f;
         }
 
-        // Drift walks while the box is on — do not zero or re-seed from pitch.
-        // Fresh notes pick a random phase so poly voices do not click alike.
-        phase1 = FastRandFloat(randomSeed);
-        phase2 = FastRandFloat(randomSeed);
+        // A drum body's low-frequency first cycle is part of its attack.
+        // Start fresh Perc hits at the same zero crossing so repeated kicks
+        // keep their weight; leave sounding retriggers and other engines alone.
+        if (percPitchSweep && !wasSounding) {
+            phase1 = 0.0f;
+            phase2 = 0.0f;
+        } else {
+            // Drift walks while the box is on — do not re-seed from pitch.
+            phase1 = FastRandFloat(randomSeed);
+            phase2 = FastRandFloat(randomSeed);
+        }
 
         // Reset mod offsets
         modCutoffOffset = 0.0f;
@@ -644,6 +796,9 @@ struct SynthVoice {
         modDecayOffset = 0.0f;
         modFine1Offset = 0.0f;
         modFine2Offset = 0.0f;
+        modEngineShapeOffset = 0.0f;
+        modEngineMotionOffset = 0.0f;
+        modEngineMotionActive = false;
 
         // Auto-Gate Timer Initialization
         if (isSeq) {
@@ -764,6 +919,7 @@ struct SynthVoice {
                 stage2 = ENV2_IDLE;
                 noiseStage = NOISE_IDLE;
                 filterStage = FLT_IDLE;
+                ResetComb();
                 return 0.0f;
             }
         }
@@ -779,12 +935,22 @@ struct SynthVoice {
             return (stepVal == -1) ? trackVal : stepVal;
         };
 
-        int algo = GetParam(sp.algorithm, trk.algorithm);
+        int algo = ResolveTrackAlgorithm(trk, sp);
+        const bool isPerc = (algo == ALGO_PERC);
+        const bool isComb = (algo == ALGO_COMB);
+        const bool isRung = (algo == ALGO_RUNG);
+        const bool isPrism = (algo == ALGO_PRISM);
+        const bool isLatex = (algo == ALGO_LATEX);
+        const bool isFmFamily = (algo == ALGO_CARRIER_MOD || isPerc);
 
         // Dual-osc AN from fmFeedback; FM keeps only a whisper of grit so FB
         // stays feedback and the core stays DX/TX-clean rather than crushed.
         int analogVal = GetParam(sp.fmFeedback, trk.fmFeedback);
-        float analogAmount = (algo == ALGO_PARALLEL) ? (analogVal / 99.0f) : 0.08f;
+        float analogAmount = 0.0f;
+        if (algo == ALGO_PARALLEL) analogAmount = analogVal / 99.0f;
+        else if (!isComb && !isRung && !isPrism && !isLatex) analogAmount = 0.08f;
+        if (algo == ALGO_PARALLEL && modEngineShapeOffset != 0.0f)
+            analogAmount = std::clamp(float(analogVal) + modEngineShapeOffset, 0.0f, 99.0f) / 99.0f;
         const bool applyPitchSlop = (algo == ALGO_PARALLEL && analogAmount > 0.0f);
         
         // --- 0. PARAMETER SMOOTHING / GLIDE CALCULATIONS (Per-Sample) ---
@@ -799,8 +965,8 @@ struct SynthVoice {
 
         // Resolve Oscillator 2 targets contextually
         float targetVol2Val = std::clamp(GetParam(sp.volume2, trk.volume2) + modVol2Offset, 0.0f, 99.0f);
-        float targetVol2Gain = (algo == ALGO_CARRIER_MOD)
-            ? (targetVol2Val / 99.0f)                      // Raw 0..1 in FM mode to protect sweet spot
+        float targetVol2Gain = (isFmFamily || isLatex)
+            ? (targetVol2Val / 99.0f)                      // Raw 0..1 in FM/Perc to protect sweet spot
             : VolumeCurve(targetVol2Val);                  // Perceptual volume LUT in Parallel mode
 
         if (smoothMorph1 < 0.0f) {
@@ -914,7 +1080,19 @@ struct SynthVoice {
 
         // Below ~-60 dB the oscillators are inaudible; stop running them.
         constexpr float kSilentAmp = 0.001f;
-        if (stage1 != ENV1_ATTACK && envLevel1 <= kSilentAmp
+        if (isComb) {
+            if (stage1 == ENV1_IDLE && noiseStage == NOISE_IDLE && !choking) {
+                ResetComb();
+                envLevel1 = 0.0f;
+                envLevel2 = 0.0f;
+                noiseEnvLevel = 0.0f;
+                filterEnvLevel = 0.0f;
+                stage2 = ENV2_IDLE;
+                filterStage = FLT_IDLE;
+                active = false;
+                return 0.0f;
+            }
+        } else if (stage1 != ENV1_ATTACK && envLevel1 <= kSilentAmp
             && stage2 != ENV2_ATTACK && envLevel2 <= kSilentAmp
             && (noiseStage == NOISE_IDLE || noiseEnvLevel <= kSilentAmp)
             && !choking) {
@@ -953,6 +1131,13 @@ struct SynthVoice {
             }
             // Recalculate envelope parameters at block rate instead of per sample
             float invSampleRate = 1.0f / (float)g_sampleRate;
+            if (isRung) {
+                // Preserve the 48 kHz time constants across device rates.
+                const float rateScale = 48000.0f * invSampleRate;
+                rungParamSlew = std::min(0.004f * rateScale, 1.0f);
+                rungDacSlew = std::min(0.012f * rateScale, 1.0f);
+                rungDcSlew = std::min(0.001f * rateScale, 1.0f);
+            }
 
             // LFO offsets are track-rate (filled once per chunk).
             const TrackVoiceMod& tm = g_trackVoiceMod[trackIdx];
@@ -966,24 +1151,40 @@ struct SynthVoice {
             modDecayOffset = tm.decay;
             modFine1Offset = tm.fine1;
             modFine2Offset = tm.fine2;
+            modEngineShapeOffset = tm.engineShape;
+            modEngineMotionOffset = tm.engineMotion;
+            modEngineMotionActive = tm.engineMotionActive;
 
-            envAtkRate1 = invSampleRate / GetEnvTime((float)GetParam(sp.attack, trk.attack));
-            float decTime1 = GetEnvTime((float)GetParam(sp.decay, trk.decay) + modDecayOffset);
+            auto AmpTime = [&](float val) {
+                return isPerc ? GetPercEnvTime(val) : GetEnvTime(val);
+            };
+            // Comb's bottom envelope is the hammer. The normal curve makes
+            // a decay of 99 last 15 seconds of noise, which is the hiss.
+            auto HammerTime = [](float val) {
+                float norm = std::clamp(val, 0.0f, 99.0f) / 99.0f;
+                return 0.0004f * powf(500.0f, powf(norm, 1.15f));
+            };
+            auto Env2Time = [&](float val) {
+                return isComb ? HammerTime(val) : AmpTime(val);
+            };
+
+            envAtkRate1 = invSampleRate / AmpTime((float)GetParam(sp.attack, trk.attack));
+            float decTime1 = AmpTime((float)GetParam(sp.decay, trk.decay) + modDecayOffset);
             envDecCoeff1 = expf(-6.9078f / ((float)g_sampleRate * decTime1));
-            float relTime1 = GetEnvTime((float)GetParam(sp.release, trk.release));
+            float relTime1 = AmpTime((float)GetParam(sp.release, trk.release));
             envRelCoeff1 = expf(-6.9078f / ((float)g_sampleRate * relTime1));
             envSusLevel1 = GetParam(sp.sustain, trk.sustain) / 99.0f;
 
-            envAtkRate2 = invSampleRate / GetEnvTime((float)GetParam(sp.attack2, trk.attack2));
-            float decTime2 = GetEnvTime((float)GetParam(sp.decay2, trk.decay2));
+            envAtkRate2 = invSampleRate / Env2Time((float)GetParam(sp.attack2, trk.attack2));
+            float decTime2 = Env2Time((float)GetParam(sp.decay2, trk.decay2));
             envDecCoeff2 = expf(-6.9078f / ((float)g_sampleRate * decTime2));
-            float relTime2 = GetEnvTime((float)GetParam(sp.release2, trk.release2));
+            float relTime2 = Env2Time((float)GetParam(sp.release2, trk.release2));
             envRelCoeff2 = expf(-6.9078f / ((float)g_sampleRate * relTime2));
             envSusLevel2 = GetParam(sp.sustain2, trk.sustain2) / 99.0f;
 
-            noiseAtkRate = invSampleRate / GetEnvTime((float)GetParam(sp.noiseAttack, trk.noiseAttack));
-            noiseDecRate = invSampleRate / GetEnvTime((float)GetParam(sp.noiseDecay, trk.noiseDecay));
-            noiseHoldSamples = (uint32_t)(GetEnvTime((float)GetParam(sp.noiseHold, trk.noiseHold)) * g_sampleRate);
+            noiseAtkRate = invSampleRate / AmpTime((float)GetParam(sp.noiseAttack, trk.noiseAttack));
+            noiseDecRate = invSampleRate / AmpTime((float)GetParam(sp.noiseDecay, trk.noiseDecay));
+            noiseHoldSamples = (uint32_t)(AmpTime((float)GetParam(sp.noiseHold, trk.noiseHold)) * g_sampleRate);
 
             filterAtkRate = invSampleRate / GetEnvTime((float)GetParam(sp.filterAttack, trk.filterAttack));
             float fDecTime = GetEnvTime((float)GetParam(sp.filterDecay, trk.filterDecay));
@@ -1014,12 +1215,14 @@ struct SynthVoice {
             // offset are all resolved in this same block, so nothing about them
             // changes between samples. Running powf per sample per oscillator
             // was buying no extra accuracy, only cost.
-            float bFine1 = std::clamp(GetParam(sp.fine, trk.fine) + modFine1Offset, -99.0f, 99.0f);
+            float bFine1 = isComb ? 0.0f : std::clamp(GetParam(sp.fine, trk.fine) + modFine1Offset, -99.0f, 99.0f);
             float bSemi1 = GetParam(sp.coarse, trk.coarse) + (bFine1 / 100.0f);
             pitchRatio1 = powf(2.0f, (bSemi1 + modPitchOffset) / 12.0f);
 
             float bFine2 = std::clamp(GetParam(sp.fine2, trk.fine2) + modFine2Offset, -99.0f, 99.0f);
             float bSemi2 = GetParam(sp.coarse2, trk.coarse2) + (bFine2 / 100.0f);
+            if ((algo == ALGO_PARALLEL || isRung) && modEngineMotionOffset != 0.0f)
+                bSemi2 += std::clamp(modEngineMotionOffset, -99.0f, 99.0f) * (24.0f / 99.0f);
             pitchRatio2 = powf(2.0f, bSemi2 / 12.0f);
 
             trackingOctaves = log2f(std::max(baseFreq, 1.0f) / 261.63f);
@@ -1046,7 +1249,276 @@ struct SynthVoice {
 
         float finalSample = 0.0f;
 
-        if (algo == ALGO_PARALLEL) {
+        if (isLatex) {
+            // Top ADSR shapes pickup level; bottom ADSR moves the bow. Both
+            // must be nonzero to inject energy. Existing filter/noise/PD/PT,
+            // velocity, choke and master paths follow below unchanged.
+            const float grip = std::clamp(smoothMorph1 / 99.0f, 0.0f, 1.0f);
+            const float surface = std::clamp(smoothMorph2 / 99.0f, 0.0f, 1.0f);
+            float tensionParam = float(GetParam(sp.fmFeedback, trk.fmFeedback));
+            if (modEngineShapeOffset != 0.0f) tensionParam += modEngineShapeOffset;
+            const float tension = std::clamp(tensionParam / 99.0f, 0.0f, 1.0f);
+            float speedParam = float(GetParam(sp.coarse2, trk.coarse2));
+            if (modEngineMotionOffset != 0.0f) speedParam += modEngineMotionOffset;
+            const float speed = std::clamp(speedParam / 99.0f, 0.0f, 1.0f);
+            const float position = std::clamp((float(GetParam(sp.fine2, trk.fine2)) + modFine2Offset) / 99.0f, 0.0f, 1.0f);
+            const float push = std::clamp(smoothVol2, 0.0f, 1.0f);
+            combBufferDirty = true;
+            finalSample = latex.Process(combBuf, freq1, float(g_sampleRate), grip,
+                tension, surface, speed, position, push, envLevel1, envLevel2) * smoothVol1;
+        }
+        else if (isPrism) {
+            // SCAN and BANK travel continuously through the baked family;
+            // env2 can push SCAN in either direction while also shaping SUB.
+            float warpParam = float(GetParam(sp.fmFeedback, trk.fmFeedback));
+            if (modEngineShapeOffset != 0.0f) warpParam += modEngineShapeOffset;
+            const float targetWarp = std::clamp(warpParam, 0.0f, 99.0f) / 99.0f;
+            const float smoothCoeff = std::min(1.0f, 240.0f / float(g_sampleRate)); // ~5 ms at 48 kHz
+            if (prismWarp < 0.0f) prismWarp = targetWarp;
+            else prismWarp += smoothCoeff * (targetWarp - prismWarp);
+            float travelParam = float(GetParam(sp.coarse2, trk.coarse2));
+            if (modEngineMotionOffset != 0.0f) travelParam += modEngineMotionOffset;
+            const float targetTravel = std::clamp(travelParam, -99.0f, 99.0f) / 99.0f;
+            if (prismTravel > 1.0f) prismTravel = targetTravel;
+            else prismTravel += smoothCoeff * (targetTravel - prismTravel);
+            const float scan = std::clamp(smoothMorph1 / 99.0f + prismTravel * envLevel2 * 0.70f, 0.0f, 1.0f);
+            const float bank = std::clamp(smoothMorph2 / 99.0f, 0.0f, 1.0f);
+            const float dt = std::clamp(freq1 / float(g_sampleRate), 0.0f, 0.45f);
+            const float warped = Prism::WarpPhase(phase1, prismWarp);
+            const float mipPosition = Prism::SafeMip(freq1, float(g_sampleRate), prismWarp);
+            const int mip0 = int(mipPosition);
+            const float mipBlend = mipPosition - float(mip0);
+            float wave = Prism::Lookup(warped, scan, bank, mip0);
+            if (mipBlend > 0.0f)
+                wave += (Prism::Lookup(warped, scan, bank, std::min(mip0 + 1, Prism::kMipCount - 1)) - wave) * mipBlend;
+            wave = Prism::Fold(wave, prismWarp);
+
+            const float targetGrit = std::clamp(float(GetParam(sp.fine2, trk.fine2)) + modFine2Offset, 0.0f, 99.0f) / 99.0f;
+            if (prismGrit < 0.0f) prismGrit = targetGrit;
+            else prismGrit += smoothCoeff * (targetGrit - prismGrit);
+            if (prismGrit > 0.0f) {
+                // Fine to coarse amplitude quantization; exactly off at GRIT 0.
+                const float steps = 255.0f - 248.0f * prismGrit;
+                const float crushed = std::round(wave * steps) / steps;
+                wave += (crushed - wave) * prismGrit;
+            }
+            // Asymmetric phase distortion and quantization can create DC even
+            // though each baked cycle is zero-mean. A ~5 Hz HP follows them.
+            prismDc += std::min(1.0f, 31.4159f / float(g_sampleRate)) * (wave - prismDc);
+            wave -= prismDc;
+            const float sub = FastSine(phase2) * envLevel2 * smoothVol2 * 0.35f;
+            finalSample = wave * envLevel1 * smoothVol1 * 0.72f + sub;
+            phase1 += dt;
+            phase2 += dt * 0.5f;
+        }
+        else if (isRung) {
+            // A clocked 8-bit ring: OSC2 clocks the register; OSC1's half-cycle
+            // comparator XORs its outgoing bit. MEMORY chooses new data versus
+            // recirculation. At 99 the register rotates exactly, with no new data.
+            float feedbackParam = float(GetParam(sp.fmFeedback, trk.fmFeedback));
+            if (modEngineShapeOffset != 0.0f) feedbackParam += modEngineShapeOffset;
+            const float targetFeedback = std::clamp(feedbackParam, 0.0f, 99.0f) / 99.0f;
+            const float targetMemory = std::clamp((float)GetParam(sp.morph2, trk.morph2) + modMorph2Offset, 0.0f, 99.0f) / 99.0f;
+            if (rungFeedback < 0.0f) rungFeedback = targetFeedback;
+            else rungFeedback += rungParamSlew * (targetFeedback - rungFeedback);
+            if (rungMemory < 0.0f) rungMemory = targetMemory;
+            else rungMemory += rungParamSlew * (targetMemory - rungMemory);
+            if (targetMemory >= 1.0f && rungMemory > 0.99999f) rungMemory = 1.0f;
+
+            // Three nonadjacent bits make a 3-bit unipolar DAC. Center before
+            // slewing and remove remaining DC from the audible logic layer.
+            const int tapCode = ((rungBits >> 7) & 1) * 4
+                              + ((rungBits >> 4) & 1) * 2
+                              + ((rungBits >> 1) & 1);
+            const float dacTarget = (tapCode * (2.0f / 7.0f)) - 1.0f;
+            rungDac += rungDacSlew * (dacTarget - rungDac);
+
+            const float depth = rungFeedback * rungFeedback;
+            const float pitchBend = std::clamp(1.0f + rungDac * depth * 1.65f, 0.18f, 2.65f);
+            const float sr = (float)g_sampleRate;
+            const float dt1 = std::clamp(freq1 * pitchBend / sr, 0.0f, 0.45f);
+            const float clockHz = currentFreq * pitchModFactor * pitchRatio2;
+            const float clockBend = std::clamp(1.0f - rungDac * depth * 0.32f, 0.68f, 1.32f);
+            const float dt2 = std::clamp(clockHz * clockBend / sr, 0.0f, 0.45f);
+
+            const float edge = std::clamp(smoothMorph1 / 99.0f, 0.0f, 1.0f);
+            // The existing band-limited oscillator gives sine/triangle at the
+            // low end and increasingly sharp saw/square colour at the high end.
+            const float tone = ProcessWave(phase1, dt1, (int)(edge * 99.0f));
+            const float clock = WaveSqr(phase2, std::max(dt2, 0.00001f));
+            const float logicRaw = 0.74f * rungDac + 0.26f * clock;
+            rungLogicDc += rungDcSlew * (logicRaw - rungLogicDc);
+            const float logic = logicRaw - rungLogicDc;
+            finalSample = 0.65f * tone * envLevel1 * smoothVol1
+                        + 0.45f * logic * envLevel2 * smoothVol2;
+
+            phase1 += dt1;
+            if (phase1 >= 1.0f) phase1 -= 1.0f;
+            phase2 += dt2;
+            if (phase2 >= 1.0f) {
+                phase2 -= 1.0f;
+                // xorshift32: fixed per-voice state, one draw per clock edge.
+                rungSeed ^= rungSeed << 13;
+                rungSeed ^= rungSeed >> 17;
+                rungSeed ^= rungSeed << 5;
+                const bool replace = rungMemory < 1.0f
+                    && (rungSeed & 0x00ffffffu) < (uint32_t)((1.0f - rungMemory) * 16777216.0f);
+                const unsigned outgoing = (rungBits >> 7) & 1u;
+                const unsigned comparator = (phase1 < 0.5f) ? 1u : 0u;
+                const unsigned incoming = replace ? (comparator ^ outgoing) : outgoing;
+                rungBits = (uint8_t)((rungBits << 1) | incoming);
+            }
+        }
+        else if (algo == ALGO_COMB) {
+            // Test routing: noise+thump -> SRR -> keytracked comb -> TONE/WID.
+            // Bottom ADSR = noise/thump level into
+            // the comb; top ADSR shapes the note after it.
+            float sr = (float)g_sampleRate;
+
+            if (++combExciteCoeffCounter >= 64) {
+                combExciteCoeffCounter = 0;
+                // The buffer sets the minimum frequency: about 0.73 Hz at 48 kHz.
+                float combHz = std::clamp(freq1, sr / (kCombDelayMax - 2.0f), sr * 0.45f);
+                float delaySamples = sr / combHz;
+                if (delaySamples < 2.0f) delaySamples = 2.0f;
+                if (delaySamples > (float)(kCombDelayMax - 2)) delaySamples = (float)(kCombDelayMax - 2);
+
+                // TONE = warm floor of the pre-comb LP. DPT = how much brighter
+                // the hammer starts before it closes to that floor.
+                float toneBase = std::clamp(GetParam(sp.morph, trk.morph) + modMorph1Offset, 0.0f, 99.0f) / 99.0f;
+                combDptAmt = std::clamp(GetParam(sp.volume2, trk.volume2) + modVol2Offset, 0.0f, 99.0f) / 99.0f;
+                // BASE is the lower edge; WIDTH opens the upper edge above it.
+                // TONE remains an additional brightness offset on that edge.
+                float baseN = std::clamp((float)GetParam(sp.fine, trk.fine), 0.0f, 99.0f) / 99.0f;
+                float widN = std::clamp((float)GetParam(sp.fine2, trk.fine2), 0.0f, 99.0f) / 99.0f;
+                float baseHz = 20.0f * powf(800.0f, baseN);
+                float ceilingHz = std::min(16000.0f, sr * 0.45f);
+                float span = std::clamp(widN + toneBase * 0.25f, 0.0f, 1.0f);
+                float floorHz = baseHz * powf(ceilingHz / baseHz, span);
+                float peakHz = baseHz * powf(ceilingHz / baseHz, std::clamp(span + combDptAmt, 0.0f, 1.0f));
+                combExciteLpFloor = std::clamp(1.0f - expf(-6.2831853f * floorHz / sr), 0.0002f, 0.98f);
+                combExciteLpPeak = std::clamp(1.0f - expf(-6.2831853f * peakHz / sr), 0.0002f, 0.98f);
+
+                // Bottom DEC = hammer-filter sweep time (~4 ms .. ~55 ms).
+                float dec2 = std::clamp((float)GetParam(sp.decay2, trk.decay2), 0.0f, 99.0f) / 99.0f;
+                float sweepTau = 0.004f + dec2 * dec2 * 0.051f;
+                combHammerFiltDec = expf(-1.0f / (sr * sweepTau));
+
+                // Felt thump: ~8–18 ms body, darker than the noise path.
+                float thumpTau = 0.008f + combDptAmt * 0.010f;
+                combThumpDec = expf(-1.0f / (sr * thumpTau));
+                float thumpCutHz = 90.0f + combDptAmt * 80.0f; // ~90–170 Hz
+                combThumpLpCoeff = std::clamp(1.0f - expf(-6.2831853f * thumpCutHz / sr), 0.0002f, 0.98f);
+
+                // BASE highpass belongs to the post-comb band filter.
+                combExciteHpCoeff = std::clamp(1.0f - expf(-6.2831853f * baseHz / sr), 0.0002f, 0.98f);
+
+                // LPF damps the feedback path. 99 is fully open.
+                float lpfNorm = std::clamp(GetParam(sp.morph2, trk.morph2) + modMorph2Offset, 0.0f, 99.0f) / 99.0f;
+                if (lpfNorm >= 0.99f) {
+                    combLoopLpCoeff = 1.0f;
+                } else {
+                    float loopCutHz = 400.0f * powf(40.0f, lpfNorm);
+                    combLoopLpCoeff = std::clamp(1.0f - expf(-6.2831853f * loopCutHz / sr), 0.0002f, 0.98f);
+                }
+
+                float srrN = std::clamp((float)GetParam(sp.bitRed, trk.bitRed), 0.0f, 99.0f) / 99.0f;
+                combSrrHoldLen = 1 + (int)(srrN * srrN * 63.0f);
+
+                float fbParam = float(GetParam(sp.fmFeedback, trk.fmFeedback));
+                if (modEngineShapeOffset != 0.0f) fbParam += modEngineShapeOffset;
+                float fbN = std::clamp(fbParam, 0.0f, 99.0f) / 99.0f;
+                float inv = 1.0f - fbN;
+                combFb = 0.85f + (1.0f - inv * inv * inv * inv) * 0.149f;
+
+                // Makeup for the live (lerped) 2-pole LP so TONE/DPT change
+                // colour, not just level. Use the brighter end so the strike
+                // has weight when the sweep is open.
+                float lpA = combExciteLpPeak;
+                float pole = sqrtf(lpA / (2.0f - lpA));
+                float toneRms = 0.45f * pole * pole; // ~2-pole noise RMS factor
+                combExciteGain = std::min(0.75f / std::max(toneRms, 0.008f), 12.0f);
+
+                int delayInt = (int)delaySamples;
+                float delayFrac = delaySamples - (float)delayInt;
+                if (delayFrac < 0.5f) {
+                    delayFrac += 1.0f;
+                    delayInt -= 1;
+                }
+                if (delayInt < 1) delayInt = 1;
+                combDelayInt = delayInt;
+                combThiranA = (1.0f - delayFrac) / (1.0f + delayFrac);
+            }
+
+            // Hammer brightness closes every sample (multiply only).
+            combHammerFiltEnv *= combHammerFiltDec;
+            combExciteLpCoeff = combExciteLpFloor
+                + (combExciteLpPeak - combExciteLpFloor) * combHammerFiltEnv;
+
+            float vLin = (smoothVol1Raw > 0.0f) ? smoothVol1Raw : 1.0f;
+            float noise = FastRandFloat(randomSeed) * 2.0f - 1.0f;
+
+            // Felt thump: decaying positive pulse through a very dark LP.
+            float thumpRaw = combThumpEnv * combThumpEnv;
+            combThumpLp += combThumpLpCoeff * (thumpRaw - combThumpLp);
+            combThumpEnv *= combThumpDec;
+            float thump = combThumpLp;
+
+            // DPT also adds thump weight (felt hammer). Noise stays for the
+            // pitched ring; thump gives the low body of the strike.
+            float thumpAmt = 0.30f + 0.55f * combDptAmt;
+            float mixed = noise * (1.0f - 0.45f * thumpAmt) + thump * thumpAmt;
+
+            // SRR remains on the exciter; TONE/WID now filter the output.
+            float grain = mixed;
+            if (combSrrHoldLen > 1) {
+                if (srrCount == 0) srrHold = grain;
+                if (++srrCount >= combSrrHoldLen) {
+                    srrCount = 0;
+                    srrHold = grain;
+                }
+                grain = srrHold;
+            }
+
+            float excitation = grain * envLevel2 * vLin;
+
+            // 1st-order Thiran fractional delay (allpass; keeps harmonics).
+            int i0 = combWrite - combDelayInt;
+            if (i0 < 0) i0 += kCombDelayMax;
+            int i1 = i0 - 1;
+            if (i1 < 0) i1 += kCombDelayMax;
+            float delayed = combBuf[i1] + combThiranA * (combBuf[i0] - combApState);
+            combApState = delayed;
+
+            combLpState += combLoopLpCoeff * (delayed - combLpState);
+
+            auto softLimit = [](float x) {
+                float a = fabsf(x);
+                if (a <= 1.0f) return x;
+                float over = a - 1.0f;
+                float s = 1.0f + over / (1.0f + over);
+                return (x < 0.0f) ? -s : s;
+            };
+            float combOut = softLimit(excitation + combLpState * combFb);
+            combBufferDirty = true;
+            combBuf[combWrite] = combOut;
+            combWrite++;
+            if (combWrite >= kCombDelayMax) combWrite = 0;
+
+            // Remove DC at the output, not on every lap of the resonator.
+            // In-loop highpass phase/loss changes the low harmonic resonances.
+            combDc += 0.0008f * (combOut - combDc);
+
+            // TONE/WID after the resonator: shape the complete ringing note
+            // without removing harmonics from the excitation or feedback loop.
+            float resonated = combOut - combDc;
+            combExciteLp += combExciteLpCoeff * (resonated - combExciteLp);
+            combExciteLp2 += combExciteLpCoeff * (combExciteLp - combExciteLp2);
+            float band = combExciteLp2 - combExciteHp;
+            combExciteHp += combExciteHpCoeff * (combExciteLp2 - combExciteHp);
+            finalSample = band * combExciteGain * envLevel1 * 0.9f;
+        }
+        else if (algo == ALGO_PARALLEL) {
             // ==========================================
             // ALGORITHM A: DUAL-OSCILLATOR MIX (PARALLEL)
             // ==========================================
@@ -1067,6 +1539,12 @@ struct SynthVoice {
 
             float finalFreq1 = freq1 * freq1AnalogScale;
             float finalFreq2 = freq2 * freq2AnalogScale;
+            if (modEngineMotionActive || modEngineMotionOffset != 0.0f) {
+                // Motion can lift oscillator B by two octaves. Keep its BLEP
+                // increment and stored phase bounded on this new route only.
+                finalFreq2 = std::clamp(finalFreq2, 0.0f, 0.45f * float(g_sampleRate));
+                if (phase2 < 0.0f || phase2 >= 1.0f) phase2 -= floorf(phase2);
+            }
 
             float dt1 = finalFreq1 / (float)g_sampleRate;
             float dt2 = finalFreq2 / (float)g_sampleRate;
@@ -1094,6 +1572,86 @@ struct SynthVoice {
             phase1 += finalFreq1 / (float)g_sampleRate;
             phase2 += finalFreq2 / (float)g_sampleRate;
         }
+        else if (isPerc) {
+            // Body + independent strike. FB 0..45 keeps the established clean
+            // range. Above 45 it progressively opens the experimental range:
+            // an inharmonic partial, body-to-strike feedback and wavefolding.
+            // MIX still balances the strike and the amount of PM/fold bite.
+            float fine2Mod = std::clamp(GetParam(sp.fine2, trk.fine2) + modFine2Offset, -99.0f, 99.0f);
+            int c2 = GetParam(sp.coarse2, trk.coarse2);
+            float ratio = (c2 <= 0) ? 0.5f : (float)c2;
+            ratio += fine2Mod / 100.0f;
+            if (modEngineMotionOffset != 0.0f)
+                ratio += std::clamp(modEngineMotionOffset, -99.0f, 99.0f) * (16.0f / 99.0f);
+            if (ratio < 0.05f) ratio = 0.05f;
+            float sr = (float)g_sampleRate;
+            float bodyFreq = std::clamp(freq1, 0.0f, sr * 0.45f);
+            float strikeFreq = std::clamp(currentFreq * pitchRatio1 * ratio, 0.0f, sr * 0.45f);
+            float dt1 = bodyFreq / sr;
+            float dt2 = strikeFreq / sr;
+            float metalDt = std::min(dt2 * 1.41421356f, 0.45f);
+
+            float fbParam = float(GetParam(sp.fmFeedback, trk.fmFeedback));
+            if (modEngineShapeOffset != 0.0f) fbParam += modEngineShapeOffset;
+            float fbValue = std::clamp(fbParam, 0.0f, 99.0f);
+            float edgeTarget = std::clamp((fbValue - 45.0f) / 54.0f, 0.0f, 1.0f);
+            edgeTarget = edgeTarget * edgeTarget * (3.0f - 2.0f * edgeTarget);
+            if (percEdge < 0.0f) percEdge = edgeTarget;
+            else percEdge += 0.004f * (edgeTarget - percEdge);
+            // Land exactly at zero after a sweep back into the clean range.
+            if (edgeTarget == 0.0f && percEdge < 0.00001f) percEdge = 0.0f;
+            const float edge = percEdge;
+            float feedbackScale = (fbValue / 99.0f) * 0.5f;
+            float feedbackPhase = phase2 + lastModOutput * feedbackScale;
+            if (edge > 0.0f)
+                feedbackPhase += lastModOutput * (edge * 0.65f) + percBodyHistory * (edge * 0.28f);
+
+            float partial = ProcessWave(feedbackPhase, dt2, (int)smoothMorph2);
+            if (edge > 0.0f) {
+                // sqrt(2) partial does not follow the body's pitch drop. Its
+                // independent continuous phase avoids a reset every strike lap.
+                float metal = ProcessWave(percMetalPhase + lastModOutput * edge * 0.10f, metalDt, 0);
+                float metalMix = edge * 0.55f;
+                partial = (partial + metal * metalMix) / (1.0f + metalMix);
+            }
+            constexpr float kFbHp = 0.995f;
+            modFbHpState = kFbHp * modFbHpState + (1.0f - kFbHp) * partial;
+            lastModOutput = partial - modFbHpState;
+
+            float balance = std::clamp(smoothVol2, 0.0f, 1.0f);
+            float pmDepth = balance * balance * (0.30f + edge * 1.65f) * envLevel2;
+            float bodyWave = ProcessWave(phase1 + lastModOutput * pmDepth, dt1, (int)smoothMorph1);
+            percBodyHistory = bodyWave * envLevel1;
+            float strikeWave = lastModOutput;
+            float foldMix = edge * balance;
+            if (foldMix > 0.0f) {
+                // Fold each source before its envelope. Distortion therefore
+                // follows the chosen body/strike decay rather than boosting
+                // the quiet end of an already-enveloped hit. No transcendental
+                // functions, allocations or new routing are needed.
+                auto fold = [](float x, float drive) {
+                    float p = (x * drive + 1.0f) * 0.25f;
+                    p -= floorf(p);
+                    return 1.0f - fabsf(p * 4.0f - 2.0f);
+                };
+                const float drive = 1.0f + foldMix * 5.0f;
+                bodyWave += foldMix * (fold(bodyWave, drive) - bodyWave);
+                strikeWave += foldMix * (fold(strikeWave, drive) - strikeWave);
+            }
+            float body = bodyWave * envLevel1;
+            float strike = strikeWave * envLevel2;
+            float strikeMix = 0.75f * balance;
+            float mixed = body * (1.0f - strikeMix) + strike * strikeMix;
+            // Keep the DC tracker warm in bypass so a live sweep back into
+            // folding cannot reintroduce an old offset. Clean output is untouched.
+            percFoldDc += 0.0015f * (mixed - percFoldDc);
+            if (foldMix > 0.0f) mixed -= percFoldDc * foldMix;
+            finalSample = mixed * smoothVol1;
+            phase1 += dt1;
+            phase2 += dt2;
+            percMetalPhase += metalDt;
+            if (percMetalPhase >= 1.0f) percMetalPhase -= 1.0f;
+        }
         else {
             // ==========================================
             // ALGORITHM B: 2-OP PHASE MODULATION FM (CARRIER / MODULATOR)
@@ -1103,13 +1661,23 @@ struct SynthVoice {
             // RAT 0 = half-ratio (octave-down modulator); 1..16 integer ratios
             float ratio = (c2 <= 0) ? 0.5f : (float)c2;
             ratio += fine2Mod / 100.0f;
+            if (modEngineMotionOffset != 0.0f)
+                ratio += std::clamp(modEngineMotionOffset, -99.0f, 99.0f) * (16.0f / 99.0f);
             if (ratio < 0.05f) ratio = 0.05f;
             float freq2 = freq1 * ratio;
+            if (modEngineMotionActive || modEngineMotionOffset != 0.0f) {
+                // High RAT plus Motion can otherwise grow phase2 faster than
+                // the single-subtraction phase wrap at the end of Process.
+                freq2 = std::clamp(freq2, 0.0f, 0.45f * float(g_sampleRate));
+                if (phase2 < 0.0f || phase2 >= 1.0f) phase2 -= floorf(phase2);
+            }
 
             float dt1 = freq1 / (float)g_sampleRate;
             float dt2 = freq2 / (float)g_sampleRate;
 
             float feedbackScale = (GetParam(sp.fmFeedback, trk.fmFeedback) / 99.0f) * 0.5f;
+            if (modEngineShapeOffset != 0.0f)
+                feedbackScale = (std::clamp(float(GetParam(sp.fmFeedback, trk.fmFeedback)) + modEngineShapeOffset, 0.0f, 99.0f) / 99.0f) * 0.5f;
             float feedbackPhase = phase2 + lastModOutput * feedbackScale;
 
             // BLEP modulator (alias soft) + DC-blocked feedback. Keep FM clean;
@@ -1162,6 +1730,20 @@ struct SynthVoice {
             float mid = filter.process(combinedSignal, stageType, analogAmount);
             filtered = filter2.process(mid, stageType, 0.0f);
         }
+        // Perc and RUNG can combine full-level layers, noise and resonance.
+        // Keep rare spikes under unity; normal-level samples are untouched.
+        if (isPerc || isRung || isPrism || isLatex) {
+            float amp = fabsf(filtered);
+            if (amp > 0.8f) {
+                float over = amp - 0.8f;
+                float limited = 0.8f + 0.2f * over / (0.2f + over);
+                filtered = (filtered < 0.0f) ? -limited : limited;
+            }
+        }
+        // String level match: a fixed +3 dB after its linear filter preserves
+        // the existing resonator, transients and envelope dynamics. No AGC or
+        // compression is added; master-bus headroom remains the existing one.
+        if (isComb) filtered *= 1.41253754f;
         return filtered * velocityScale * chokeVolume * targetMasterVol;
     }
 };
@@ -1298,6 +1880,10 @@ static bool EvaluateCondition(const std::string& cond, int trackIdx) {
 // ==========================================================================
 // REAL-TIME AUDIO DSP CALLBACK (24 PPQN Tick Clock with Synth & Sampler)
 // ==========================================================================
+// Fixed track-insert DSP state. Comb buffers are zero-initialized at program
+// startup; the callback neither allocates nor clears large delay lines.
+static TrackInsertFX g_trackInsertFX[8];
+
 void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
     EnableFlushToZero();
     auto startTime = std::chrono::high_resolution_clock::now(); // Record start time
@@ -1395,7 +1981,7 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
             }
         }
 
-        UpdateGlobalLFOs();
+        UpdateGlobalLFOs(chunkSize);
         AccumulateTrackVoiceMods();
 
         // Master FX mix modulation reads only g_globalLFOValues, which updates
@@ -1429,6 +2015,15 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
             int currentStepIdx = (trk.localTick / 6) % trk.stepLength;
             if (currentStepIdx < 0) currentStepIdx = 0;
             const Step& step = trk.steps[currentStepIdx];
+            TrackInsertParams insert;
+            insert.type=std::clamp(trk.trackFxType,(int)TRACK_FX_NONE,(int)TRACK_FX_REVERB);
+            if (insert.type==TRACK_FX_NONE) {
+                g_trackInsertFX[t].setParameters(insert,(float)g_sampleRate);
+                continue;
+            }
+            float modComb[5]={};
+            float modForm[5]={};
+            float modVerb[5]={};
 
             float modTapeMem = 0.0f;
             float modTapeHds = 0.0f;
@@ -1452,7 +2047,13 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                         const ModSlot& m = srcTrk.lfo1Slots[s];
                         if (m.destType == 1 && m.destTrack == t) {
                             float modVal = g_globalLFOValues[srcTrkIdx][0] * (m.depth / 99.0f);
-                            if (m.destParam == DEST_TAPE_MEM)        modTapeMem += modVal * 99.0f;
+                            if (m.destParam >= DEST_COMB_TUNE && m.destParam <= DEST_COMB_MIX)
+                                modComb[m.destParam-DEST_COMB_TUNE] += modVal * 99.0f;
+                            else if (m.destParam >= DEST_FORM_VOWEL && m.destParam <= DEST_FORM_MIX)
+                                modForm[m.destParam-DEST_FORM_VOWEL] += modVal * 99.0f;
+                            else if (m.destParam >= DEST_VERB_SIZE && m.destParam <= DEST_VERB_MIX)
+                                modVerb[m.destParam-DEST_VERB_SIZE] += modVal * 99.0f;
+                            else if (m.destParam == DEST_TAPE_MEM)        modTapeMem += modVal * 99.0f;
                             else if (m.destParam == DEST_TAPE_HDS)   modTapeHds += modVal * 3.0f;
                             else if (m.destParam == DEST_TAPE_SPR)   modTapeSpr += modVal * 99.0f;
                             else if (m.destParam == DEST_TAPE_SPD)   modTapeSpd += modVal * 99.0f;
@@ -1472,7 +2073,13 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                         const ModSlot& m = srcTrk.lfo2Slots[s];
                         if (m.destType == 1 && m.destTrack == t) {
                             float modVal = g_globalLFOValues[srcTrkIdx][1] * (m.depth / 99.0f);
-                            if (m.destParam == DEST_TAPE_MEM)        modTapeMem += modVal * 99.0f;
+                            if (m.destParam >= DEST_COMB_TUNE && m.destParam <= DEST_COMB_MIX)
+                                modComb[m.destParam-DEST_COMB_TUNE] += modVal * 99.0f;
+                            else if (m.destParam >= DEST_FORM_VOWEL && m.destParam <= DEST_FORM_MIX)
+                                modForm[m.destParam-DEST_FORM_VOWEL] += modVal * 99.0f;
+                            else if (m.destParam >= DEST_VERB_SIZE && m.destParam <= DEST_VERB_MIX)
+                                modVerb[m.destParam-DEST_VERB_SIZE] += modVal * 99.0f;
+                            else if (m.destParam == DEST_TAPE_MEM)        modTapeMem += modVal * 99.0f;
                             else if (m.destParam == DEST_TAPE_HDS)   modTapeHds += modVal * 3.0f;
                             else if (m.destParam == DEST_TAPE_SPR)   modTapeSpr += modVal * 99.0f;
                             else if (m.destParam == DEST_TAPE_SPD)   modTapeSpd += modVal * 99.0f;
@@ -1505,6 +2112,27 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
             s_finalSmr[t]  = std::clamp((int)(GetParam(step.params.tapeSmearRate,  tracks[t].tapeSmearRate) + modTapeSmr), 0, 99);
             s_finalSms[t]  = std::clamp((int)(GetParam(step.params.tapeSmearSize,  tracks[t].tapeSmearSize) + modTapeSms), 0, 99);
             s_finalMix[t]  = std::clamp((int)(GetParam(step.params.tapeMix,        tracks[t].tapeMix)       + modTapeMix), 0, 99);
+
+            insert.memory=s_finalMem[t];insert.heads=s_finalHds[t];insert.spread=s_finalSpr[t];
+            insert.speed=s_finalSpd[t];insert.tether=s_finalTet[t];insert.drift=s_finalDrf[t];insert.driftRate=s_finalDrt[t];
+            insert.tapeFeedback=s_finalFdb[t];insert.fbSpread=s_finalFsp[t];insert.fbSource=s_finalFsc[t];
+            insert.freeze=s_finalFrz[t];insert.smearRate=s_finalSmr[t];insert.smearSize=s_finalSms[t];insert.tapeMix=s_finalMix[t];
+            insert.combTune=std::clamp((int)(GetParam(step.params.fxCombTune,trk.fxCombTune)+modComb[0]),0,99);
+            insert.combFeedback=std::clamp((int)(GetParam(step.params.fxCombFeedback,trk.fxCombFeedback)+modComb[1]),0,99);
+            insert.combDamp=std::clamp((int)(GetParam(step.params.fxCombDamp,trk.fxCombDamp)+modComb[2]),0,99);
+            insert.combDrive=std::clamp((int)(GetParam(step.params.fxCombDrive,trk.fxCombDrive)+modComb[3]),0,99);
+            insert.combMix=std::clamp((int)(GetParam(step.params.fxCombMix,trk.fxCombMix)+modComb[4]),0,99);
+            insert.formVowel=std::clamp((int)(GetParam(step.params.fxFormVowel,trk.fxFormVowel)+modForm[0]),0,99);
+            insert.formShift=std::clamp((int)(GetParam(step.params.fxFormShift,trk.fxFormShift)+modForm[1]),0,99);
+            insert.formReso=std::clamp((int)(GetParam(step.params.fxFormReso,trk.fxFormReso)+modForm[2]),0,99);
+            insert.formDrive=std::clamp((int)(GetParam(step.params.fxFormDrive,trk.fxFormDrive)+modForm[3]),0,99);
+            insert.formMix=std::clamp((int)(GetParam(step.params.fxFormMix,trk.fxFormMix)+modForm[4]),0,99);
+            insert.verbSize=std::clamp((int)(GetParam(step.params.fxVerbSize,trk.fxVerbSize)+modVerb[0]),0,99);
+            insert.verbDecay=std::clamp((int)(GetParam(step.params.fxVerbDecay,trk.fxVerbDecay)+modVerb[1]),0,99);
+            insert.verbDamp=std::clamp((int)(GetParam(step.params.fxVerbDamp,trk.fxVerbDamp)+modVerb[2]),0,99);
+            insert.verbDiffuse=std::clamp((int)(GetParam(step.params.fxVerbDiffuse,trk.fxVerbDiffuse)+modVerb[3]),0,99);
+            insert.verbMix=std::clamp((int)(GetParam(step.params.fxVerbMix,trk.fxVerbMix)+modVerb[4]),0,99);
+            g_trackInsertFX[t].setParameters(insert,(float)g_sampleRate);
         }
 
         // --- CHUNK-RATE MASTER PERFORMANCE FILTER UPDATE ---
@@ -1525,8 +2153,16 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
             g_masterPerfFilterR.calculateCoefficients(finalCutoffHz, resNorm, (float)g_sampleRate);
         }
 
+        // Rotate the sampled position so periodic per-voice work isn't always
+        // missed by the estimated section breakdown.
+        static uint32_t profilePhase = 0;
+        const ma_uint32 profileAt = profilePhase++ % chunkSize;
         for (ma_uint32 i = 0; i < chunkSize; ++i) {
             ma_uint32 outIdx = samplesProcessed + i;
+            // Estimate section costs from one sample per chunk. Overall CPU
+            // and deadline meters still time the complete callback exactly.
+            // Sampling avoids six clock queries for every audio sample.
+            const bool profileSample = (i == profileAt);
 
             if (g_externalMidiStartTriggered.exchange(false, std::memory_order_acq_rel)) {
                 g_currentTick = -1;
@@ -1704,7 +2340,8 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                                                     if (g_trackVoices[t][targetIdx].active) {
                                                         g_trackVoices[t][targetIdx].Choke();
                                                     }
-                                                    g_trackVoices[t][targetIdx].Trigger(freq, depth, time, step.velocity, true, step.noteLength, glide); // Pass Glide Time
+                                                    g_trackVoices[t][targetIdx].Trigger(freq, depth, time, step.velocity, true, step.noteLength, glide,
+                                                        ResolveTrackAlgorithm(tracks[t], step.params) == ALGO_PERC);
                                                     g_trackVoiceIndex[t] = (targetIdx + 1) % finalPolyMode;
                                                 } else if (tracks[t].engineType == ENGINE_SAMPLER) {
                                                     int slot = GetParam(step.params.sampleSlot, tracks[t].sampleSlot);
@@ -1788,7 +2425,8 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                                 if (tracks[t].engineType == ENGINE_SYNTH) {
                                     int targetIdx = StealSynthVoice(t, retrigPoly);
                                     g_trackVoices[t][targetIdx].Release();
-                                    g_trackVoices[t][targetIdx].Trigger(freq, depth, time, ar.velocity, true, 0, glide);
+                                    g_trackVoices[t][targetIdx].Trigger(freq, depth, time, ar.velocity, true, 0, glide,
+                                        ResolveTrackAlgorithm(tracks[t], step.params) == ALGO_PERC);
                                     g_trackVoiceIndex[t] = (targetIdx + 1) % retrigPoly;
                                 } else if (tracks[t].engineType == ENGINE_SAMPLER) {
                                     int slot = (step.params.sampleSlot == -1) ? tracks[t].sampleSlot : step.params.sampleSlot;
@@ -1829,7 +2467,8 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
             int activeVoices = 0;
             float trackDry[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-            auto tVoice0 = std::chrono::high_resolution_clock::now();
+            std::chrono::high_resolution_clock::time_point tVoice0;
+            if (profileSample) tVoice0 = std::chrono::high_resolution_clock::now();
             for (int t = 0; t < 8; ++t) {
                 if (tracks[t].muted) {
                     for (int v = 0; v < 4; ++v) {
@@ -1875,10 +2514,13 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                 if (trackVoicesSounding > 0) soundingTracks++;
                 trackDry[t] = trackSampleSum * 0.25f;
             }
-            auto tVoice1 = std::chrono::high_resolution_clock::now();
-            accVoiceSec += std::chrono::duration<double>(tVoice1 - tVoice0).count();
+            if (profileSample) {
+                const auto tVoice1 = std::chrono::high_resolution_clock::now();
+                accVoiceSec += std::chrono::duration<double>(tVoice1 - tVoice0).count() * chunkSize;
+            }
 
-            auto tTape0 = std::chrono::high_resolution_clock::now();
+            std::chrono::high_resolution_clock::time_point tTape0;
+            if (profileSample) tTape0 = std::chrono::high_resolution_clock::now();
             for (int t = 0; t < 8; ++t) {
                 if (tracks[t].muted) continue;
 
@@ -1886,16 +2528,7 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                 if (currentStepIdx < 0) currentStepIdx = 0;
                 const Step& step = tracks[t].steps[currentStepIdx];
 
-                float processedSum = trackDry[t];
-                if (s_finalMix[t] > 0) {
-                    processedSum = g_trackTapeFX[t].process(
-                                trackDry[t],
-                                s_finalMem[t], s_finalHds[t], s_finalSpr[t], s_finalSpd[t], s_finalTet[t],
-                                s_finalDrf[t], s_finalDrt[t], s_finalFdb[t], s_finalFsp[t], s_finalFsc[t],
-                                s_finalFrz[t], s_finalSmr[t], s_finalSms[t], s_finalMix[t],
-                                g_sampleRate
-                            );
-                }
+                const float processedSum = g_trackInsertFX[t].process(trackDry[t],g_trackTapeFX[t],(float)g_sampleRate);
 
                 masterDryMono += processedSum;
 
@@ -1915,8 +2548,10 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                 float panSendNorm = (float)panSendVal / 99.0f;
                 autoPanSendBusMono += processedSum * panSendNorm;
             }
-            auto tTape1 = std::chrono::high_resolution_clock::now();
-            accTapeSec += std::chrono::duration<double>(tTape1 - tTape0).count();
+            if (profileSample) {
+                const auto tTape1 = std::chrono::high_resolution_clock::now();
+                accTapeSec += std::chrono::duration<double>(tTape1 - tTape0).count() * chunkSize;
+            }
 
             // --- MASTER HEADROOM ---
                         // A fixed 0.35 was fine for one track and hopeless for eight:
@@ -1948,7 +2583,8 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                         float panSendL = autoPanSendBusMono * kMasterScale;
                         float panSendR = autoPanSendBusMono * kMasterScale;
 
-            auto tFx0 = std::chrono::high_resolution_clock::now();
+            std::chrono::high_resolution_clock::time_point tFx0;
+            if (profileSample) tFx0 = std::chrono::high_resolution_clock::now();
             // These four run as sends: mixNorm is deliberately 1.0 so process()
             // returns pure wet, which is then scaled by the global mix below.
             // That means their internal "mix <= 0" early-outs can never fire, so
@@ -2017,8 +2653,10 @@ void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma
                 panWetL *= globalPanMix;
                 panWetR *= globalPanMix;
             }
-            auto tFx1 = std::chrono::high_resolution_clock::now();
-            accFxSec += std::chrono::duration<double>(tFx1 - tFx0).count();
+            if (profileSample) {
+                const auto tFx1 = std::chrono::high_resolution_clock::now();
+                accFxSec += std::chrono::duration<double>(tFx1 - tFx0).count() * chunkSize;
+            }
 
             // --- MASTER MIX SUM ---
             float finalL = masterL + reverbWetL + delayWetL + satWetL + panWetL;
@@ -2221,8 +2859,12 @@ static bool OpenAudioDeviceOnce(bool duplex, int captureIdx, ma_uint32 rate, ma_
     }
 
     ma_context* ctx = g_maContextInit ? &g_maContext : nullptr;
-    if (ma_device_init(ctx, &deviceConfig, &g_audioDevice) != MA_SUCCESS)
+    ma_result initResult = ma_device_init(ctx, &deviceConfig, &g_audioDevice);
+    if (initResult != MA_SUCCESS) {
+        fprintf(stderr, "[AUDIO] init failed (%s), rate=%u duplex=%d\n",
+                ma_result_description(initResult), rate, duplex);
         return false;
+    }
 
     // Sample rate is known after init; allocate FX before the callback can run.
     if (g_audioDevice.sampleRate != 0)
@@ -2232,7 +2874,10 @@ static bool OpenAudioDeviceOnce(bool duplex, int captureIdx, ma_uint32 rate, ma_
         g_audioPeriodFrames = period;
     EnsureFxRate();
 
-    if (ma_device_start(&g_audioDevice) != MA_SUCCESS) {
+    ma_result startResult = ma_device_start(&g_audioDevice);
+    if (startResult != MA_SUCCESS) {
+        fprintf(stderr, "[AUDIO] start failed (%s, %d), rate=%u duplex=%d\n",
+                ma_result_description(startResult), (int)startResult, rate, duplex);
         ma_device_uninit(&g_audioDevice);
         return false;
     }
@@ -2329,6 +2974,10 @@ void InitAudioEngine() {
         g_maContextInit = true;
 #endif
     RefreshUsbCaptureDevicesInternal();
+    g_audioRequestApplied = true;
+    g_audioRequestedDuplex = false;
+    g_audioRequestedCapture = g_usbCaptureRequested;
+    g_audioRequestedListCount = (int)g_usbCaptures.size();
 
     if (!OpenAudioDevice(false, g_usbCaptureRequested)) {
         fprintf(stderr, "[AUDIO] Playback device failed to open; continuing silent.\n");
@@ -2388,6 +3037,29 @@ int GetAudioPeriodFrames() {
     return (int)g_audioPeriodFrames;
 }
 
+void ApplyTrackLogicalEngine(int trackIdx, int leng) {
+    if (trackIdx < 0 || trackIdx >= 8) return;
+    if (leng < 0 || leng >= LOGICAL_ENGINE_COUNT) leng = LENG_DUAL_OSC;
+
+    Track& trk = tracks[trackIdx];
+    const bool leavingUsb = (trk.engineType == ENGINE_USB);
+
+    for (int v = 0; v < 4; ++v) {
+        g_trackVoices[trackIdx][v].Choke();
+        g_samplerVoices[trackIdx][v].Release();
+    }
+    g_activeRetrigs[trackIdx].remainingTriggers = 0;
+
+    SetLogicalEngine(trk, leng);
+    if (trk.engineType == ENGINE_SYNTH &&
+        (trk.algorithm == ALGO_CARRIER_MOD || trk.algorithm == ALGO_PERC)) {
+        trk.coarse2 = std::clamp(trk.coarse2, 0, 16);
+    }
+
+    if (leavingUsb)
+        ResetUsbFilter();
+}
+
 void ToggleTrack8Usb() {
     Track& trk = tracks[7];
     if (trk.engineType == ENGINE_USB) {
@@ -2395,8 +3067,8 @@ void ToggleTrack8Usb() {
         trk.algorithm = g_usbPreviousAlgo;
         if (trk.engineType == ENGINE_SAMPLER && trk.algorithm != ALGO_GRANULAR)
             trk.algorithm = ALGO_SAMPLE;
-        if (trk.engineType == ENGINE_SYNTH && trk.algorithm != ALGO_CARRIER_MOD)
-            trk.algorithm = ALGO_PARALLEL;
+        if (trk.engineType == ENGINE_SYNTH)
+            trk.algorithm = SanitizeAlgorithm(ENGINE_SYNTH, trk.algorithm);
         menuFeedback = (trk.engineType == ENGINE_SAMPLER) ? "T8 SAMPLER" : "T8 SYNTH";
     } else {
         g_usbPreviousEngine = trk.engineType;
@@ -2430,22 +3102,20 @@ void PollUsbAudioDevice() {
 
     // Reinit only when the request changes. A failed duplex must not retry
     // every frame (that would stop/start the DAC in a loop).
-    static bool s_appliedDuplex = false;
-    static int s_appliedCap = -1;
-    static int s_appliedListCount = -1;
     int listCount = (int)g_usbCaptures.size();
-    bool listGrewWhileSilent = wantDuplex && !g_usbCaptureLive && listCount != s_appliedListCount;
+    bool listGrewWhileSilent = wantDuplex && !g_usbCaptureLive && listCount != g_audioRequestedListCount;
 
-    if (g_audioInitialized && wantDuplex == s_appliedDuplex
-        && (!wantDuplex || wantCap == s_appliedCap)
+    if (g_audioRequestApplied && wantDuplex == g_audioRequestedDuplex
+        && (!wantDuplex || wantCap == g_audioRequestedCapture)
         && !listGrewWhileSilent) {
         return;
     }
 
+    g_audioRequestApplied = true;
+    g_audioRequestedDuplex = wantDuplex;
+    g_audioRequestedCapture = wantCap;
+    g_audioRequestedListCount = listCount;
     ReinitAudioDevice(wantDuplex, wantCap);
-    s_appliedDuplex = wantDuplex;
-    s_appliedCap = wantCap;
-    s_appliedListCount = listCount;
 }
 
 static void ClearSampleAsset(SampleAsset& out) {
@@ -2585,6 +3255,7 @@ bool LoadSampleToPool(int slotIdx, const std::string& filename, bool pauseAudio)
         return false;
     }
 
+    InvalidateSamplerVoicesUsingBuffer(g_samplePool[slotIdx].pcmData.data());
     g_samplePool[slotIdx] = std::move(loaded);
     menuFeedback = "SAMPLE CRUNCHED TO POOL!";
     return true;
@@ -2612,7 +3283,8 @@ static void TriggerVoiceLiveImpl(int trackIdx, int midiNote, int velocity, bool 
         if (g_trackVoices[trackIdx][targetIdx].active) {
             g_trackVoices[trackIdx][targetIdx].Choke();
         }
-        g_trackVoices[trackIdx][targetIdx].Trigger(freq, depth, time, velocity, gated, 0, glide);
+        g_trackVoices[trackIdx][targetIdx].Trigger(freq, depth, time, velocity, gated, 0, glide,
+            SanitizeAlgorithm(ENGINE_SYNTH, trk.algorithm) == ALGO_PERC);
         g_trackVoiceIndex[trackIdx] = (targetIdx + 1) % finalPolyMode;
     } else if (trk.engineType == ENGINE_SAMPLER) {
         int slot = trk.sampleSlot;

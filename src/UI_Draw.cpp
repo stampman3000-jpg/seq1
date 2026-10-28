@@ -430,6 +430,38 @@ void DrawSourceWaveform(int morph, int x, int y, int w, int h, bool isSelected, 
     }
 }
 
+void DrawCombWaveform(int fdbk, int lpf, int tone, int x, int y, int w, int h, bool isSelected, Color color) {
+    for (int dx = 2; dx < w - 2; dx += 2) {
+        DrawPixel(x + dx, y + h - 2, color);
+    }
+    for (int dy = 0; dy < h; dy += 3) {
+        DrawPixel(x, y + dy, color);
+        DrawPixel(x + w - 1, y + dy, color);
+    }
+    if (isSelected) { DrawFocusFrame(x, y, w, h); UiCaptureFocusValue(tone); }
+
+    float decay = 1.6f - (std::clamp(fdbk, 0, 99) / 99.0f) * 1.25f;
+    float bright = std::clamp(lpf, 0, 99) / 99.0f;
+    float toneN = std::clamp(tone, 0, 99) / 99.0f;
+    int midY = y + h / 2;
+    int prevPixelY = midY;
+    float lp = 0.0f;
+    float lpCoeff = 0.10f + toneN * toneN * 0.85f;
+    float harm = 0.15f + bright * 0.35f;
+    int span = std::max(w - 4, 1);
+    for (int dx = 2; dx < w - 2; ++dx) {
+        float t = (float)(dx - 2) / (float)span;
+        float env = expf(-t * decay * 3.2f);
+        float s = env * sinf(t * 6.283185f * 3.0f);
+        s += env * harm * (fdbk / 99.0f) * sinf(t * 6.283185f * 9.0f);
+        lp += lpCoeff * (s - lp);
+        int ampOffset = (int)(lp * (h / 2 - 2));
+        int pixelY = midY - ampOffset;
+        if (dx > 2) DrawPixelLine(x + dx - 1, prevPixelY, x + dx, pixelY, color);
+        prevPixelY = pixelY;
+    }
+}
+
 void DrawSlider(int val, int minVal, int maxVal, int x, int y, int w, bool isSelected, bool showValue, Color color) {
     DrawPixelLine(x + 1, y + 2, x + w - 2, y + 2, color);
     DrawPixelLine(x, y, x, y + 4, color);

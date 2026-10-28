@@ -54,6 +54,43 @@ static int8_t DefaultStepNote(int trackIdx) {
     return (int8_t)KeyRootMidiAtOctave(ResolveTrackKeyRoot(trackIdx), currentOctave);
 }
 
+// Keep the selected step and the sequencer page together across all screens.
+// Key repeat remains in the caller; this performs just one navigation step.
+static void MoveStepCursor(int direction) {
+    cursorStep = (cursorStep + direction + 32) % 32;
+    activePage = cursorStep / 16;
+}
+
+// One dispatch for Shift+Backspace, so the single-step and page operations
+// cannot both run for the same press. The caller owns the keyboard modifiers.
+static void ClearShiftBackspace(bool stepOnly) {
+    Track& trk = tracks[selectedTrack];
+    if (stepOnly) {
+        trk.steps[cursorStep].params.reset();
+        menuFeedback = "STEP LOCKS CLEARED";
+        return;
+    }
+    const bool sequencer = currentScreen == SCREEN_SEQ_1_4 || currentScreen == SCREEN_SEQ_5_8;
+    const int start = activePage * 16;
+    for (int s = start; s < start + 16; ++s) {
+        Step& step = trk.steps[s];
+        if (sequencer) {
+            step.note = -1;
+            step.velocity = 0;
+            step.retrigger = 0;
+            step.microtiming = 0;
+            step.chordType = 0;
+            for (auto& note : step.chordNotes) note = -1;
+        }
+        step.params.reset();
+        if (sequencer) ChaosSyncSource(selectedTrack, s);
+    }
+    if (sequencer)
+        menuFeedback = activePage == 0 ? "PAGE 1 TRIGS RESET" : "PAGE 2 TRIGS RESET";
+    else
+        menuFeedback = activePage == 0 ? "PAGE 1 PARAM LOCKS RESET" : "PAGE 2 PARAM LOCKS RESET";
+}
+
 static char g_keyFeedback[24];
 
 static void NudgeKeySelection(int* lock, int* root, int dir) {
@@ -543,7 +580,7 @@ static void HandleSystemMenuInputs(int menuDir, int encoderTurn) {
             charIdx += charChange;
             if (charIdx < 0) charIdx = kCharSetSize - 1;
             if (charIdx >= kCharSetSize) charIdx = 0;
-            
+
             g_typingBuffer[g_typingCursor] = kCharSet[charIdx];
         }
 
@@ -578,30 +615,112 @@ static void HandleSystemMenuInputs(int menuDir, int encoderTurn) {
     }
 }
 
+static int NextVoiceDestination(const Track& target, int savedId, int direction) {
+    int ids[32];
+    const int count = BuildVoiceDestinations(target, ids, 32);
+    if (count == 0) return savedId;
+    const int* found = std::find(ids, ids + count, savedId);
+    if (found != ids + count) {
+        int index = int(found - ids);
+        return ids[(index + (direction > 0 ? 1 : count - 1)) % count];
+    }
+    // A saved route from another engine/insert remains untouched until edited.
+    // Recover in the requested direction from its original numeric ID.
+    if (direction > 0) {
+        int best = -1;
+        for (int i = 0; i < count; ++i)
+            if (ids[i] > savedId && (best < 0 || ids[i] < best)) best = ids[i];
+        return best < 0 ? *std::min_element(ids, ids + count) : best;
+    }
+    int best = -1;
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < savedId && ids[i] > best) best = ids[i];
+    return best < 0 ? *std::max_element(ids, ids + count) : best;
+}
+
+static void NavigateLfoPopupFocus(int slotDelta, int fieldDelta) {
+    lfoPopupSlot = (lfoPopupSlot + slotDelta + 3) % 3;
+    lfoPopupField = (lfoPopupField + fieldDelta + 4) % 4;
+}
+
+static bool g_lfoPopupEncWasDown = true;
+
+static void OpenLfoPopup(int lfoIndex, bool encoderButton) {
+    lfoPopupOpen = true;
+    lfoPopupLfoIdx = lfoIndex;
+    lfoPopupSlot = 0;
+    lfoPopupField = 0;
+    // A click already held at entry must be released before it can close us.
+    g_lfoPopupEncWasDown = encoderButton;
+}
+
+static bool LfoPopupCloseRequested(bool escapePressed, bool actionPressed, bool encoderButton) {
+    const bool encoderClick = encoderButton && !g_lfoPopupEncWasDown;
+    g_lfoPopupEncWasDown = encoderButton;
+    return escapePressed || actionPressed || encoderClick;
+}
+
 // Handles the LFO Modulation matrix popup grid
+static void ApplyLfoPopupEdit(int delta) {
+    Track& trk = tracks[selectedTrack];
+    ModSlot& m = lfoPopupLfoIdx == 0 ? trk.lfo1Slots[lfoPopupSlot] : trk.lfo2Slots[lfoPopupSlot];
+    if (lfoPopupField == 0) {
+        int step = (delta > 0) ? 1 : ((delta < 0) ? -1 : 0);
+        if (step != 0) {
+            m.destType += step;
+            if (m.destType < 0) m.destType = 2;
+            if (m.destType > 2) m.destType = 0;
+
+            if (m.destType == 1) {
+                m.destParam = DEST_CUTOFF;
+                if (m.depth == 0) m.depth = 40;
+            }
+            else if (m.destType == 2) {
+                m.destParam = DEST_REV_MIX;
+                if (m.depth == 0) m.depth = 40;
+            }
+            else {
+                m.destParam = DEST_NONE;
+            }
+        }
+    }
+    else if (lfoPopupField == 1 && m.destType == 1) {
+        int step = (delta > 0) ? 1 : ((delta < 0) ? -1 : 0);
+        if (step != 0) {
+            m.destTrack += step;
+            if (m.destTrack < 0) m.destTrack = 7;
+            if (m.destTrack > 7) m.destTrack = 0;
+        }
+    }
+    else if (lfoPopupField == 2 && m.destType != 0) {
+        int step = (delta > 0) ? 1 : ((delta < 0) ? -1 : 0);
+        if (step != 0) {
+            if (m.destType == 1) {
+                const int targetIdx = std::clamp(m.destTrack, 0, 7);
+                m.destParam = NextVoiceDestination(tracks[targetIdx], m.destParam, step);
+            } else if (m.destType == 2) {
+                m.destParam += step;
+                if (m.destParam < DEST_REV_MIX) m.destParam = DEST_PAN_MIX;
+                if (m.destParam > DEST_PAN_MIX)  m.destParam = DEST_REV_MIX;
+            }
+        }
+    }
+    else if (lfoPopupField == 3 && m.destType != 0) {
+        m.depth = std::clamp(m.depth + delta, -99, 99);
+    }
+}
+
 static void HandleLfoPopupInputs(int encoderTurn, bool encoderButton, bool isShiftDown) {
-    if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
+    if (LfoPopupCloseRequested(IsKeyPressed(KEY_ESCAPE), IsActionKeyPressed(), encoderButton)) {
         lfoPopupOpen = false;
         return;
     }
 
     if (!isShiftDown) {
-        if (IsKeyPressed(KEY_UP)) {
-            lfoPopupSlot--;
-            if (lfoPopupSlot < 0) lfoPopupSlot = 2;
-        }
-        if (IsKeyPressed(KEY_DOWN)) {
-            lfoPopupSlot++;
-            if (lfoPopupSlot > 2) lfoPopupSlot = 0;
-        }
-        if (IsKeyPressed(KEY_LEFT)) {
-            lfoPopupField--;
-            if (lfoPopupField < 0) lfoPopupField = 3;
-        }
-        if (IsKeyPressed(KEY_RIGHT)) {
-            lfoPopupField++;
-            if (lfoPopupField > 3) lfoPopupField = 0;
-        }
+        if (IsKeyPressed(KEY_UP)) NavigateLfoPopupFocus(-1, 0);
+        if (IsKeyPressed(KEY_DOWN)) NavigateLfoPopupFocus(1, 0);
+        if (IsKeyPressed(KEY_LEFT)) NavigateLfoPopupFocus(0, -1);
+        if (IsKeyPressed(KEY_RIGHT)) NavigateLfoPopupFocus(0, 1);
     }
 
     bool triggerIncBy10 = false;
@@ -637,61 +756,161 @@ static void HandleLfoPopupInputs(int encoderTurn, bool encoderButton, bool isShi
         lfoEditRepeatTimer = 0.0f;
     }
 
-    if (triggerIncBy10 || triggerDecBy10 || triggerIncBy1 || triggerDecBy1) {
-        Track& trk = tracks[selectedTrack];
-        ModSlot& m = (lfoPopupLfoIdx == 0) ? trk.lfo1Slots[lfoPopupSlot] : trk.lfo2Slots[lfoPopupSlot];
+    // Arrows keep their existing slot/field and shifted edit repeat feel;
+    // a bare encoder turn edits whichever field is focused.
+    if (triggerIncBy10 || triggerDecBy10 || triggerIncBy1 || triggerDecBy1 || encoderTurn != 0) {
+        const int delta = triggerIncBy10 ? 10 : triggerDecBy10 ? -10 :
+                          triggerIncBy1 ? 1 : triggerDecBy1 ? -1 : encoderTurn;
+        ApplyLfoPopupEdit(delta);
+    }
+}
 
-        int delta = 0;
-        if (triggerIncBy10)      delta = 10;
-        else if (triggerDecBy10) delta = -10;
-        else if (triggerIncBy1)  delta = 1;
-        else if (triggerDecBy1)  delta = -1;
+static char g_engineFeedback[24];
+static bool g_enginePopupEncWasDown = true;
 
-        if (lfoPopupField == 0) {
-            int step = (delta > 0) ? 1 : ((delta < 0) ? -1 : 0);
-            if (step != 0) {
-                m.destType += step;
-                if (m.destType < 0) m.destType = 2;
-                if (m.destType > 2) m.destType = 0;
-                
-                if (m.destType == 1) {
-                    m.destParam = DEST_CUTOFF;
-                    if (m.depth == 0) m.depth = 40;
-                }
-                else if (m.destType == 2) {
-                    m.destParam = DEST_REV_MIX;
-                    if (m.depth == 0) m.depth = 40;
-                }
-                else {
-                    m.destParam = DEST_NONE;
-                }
-            }
+static int SynthMaxColForTrack(const Track& trk, int row) {
+    if (trk.engineType == ENGINE_USB) return 1;
+    if (trk.engineType == ENGINE_SAMPLER) {
+        if (row == 1) return 12;
+        // The sample page ends at POS; granular-only controls belong to GRAIN.
+        // Respect algorithm locks while inspecting a step as well as track mode.
+        const bool inspectStep = IsKeyDown(KEY_X) || g_hardwareEncoderClicked;
+        const StepParams& sp = trk.steps[cursorStep].params;
+        const int algo = inspectStep && sp.algorithm != -1 ? sp.algorithm : trk.algorithm;
+        return algo == ALGO_GRANULAR ? 8 : 5;
+    }
+    return 11;
+}
+
+static int SynthMinColForTrack(const Track& trk, int row) {
+    return trk.engineType == ENGINE_SAMPLER && row == 1 ? 1 : 0;
+}
+
+static void ClampSynthGridForTrack(int trackIdx) {
+    const Track& trk = tracks[trackIdx];
+    if (trk.engineType == ENGINE_USB) {
+        synthGridRow = 1;
+        if (synthGridCol > 1) synthGridCol = 0;
+        if (synthGridCol < 0) synthGridCol = 0;
+        return;
+    }
+    if (TrackIsComb(trk)) {
+        if (synthGridRow < 1) synthGridRow = 1;
+        if (synthGridRow > 2) synthGridRow = 2;
+        int maxCol = SynthMaxColForTrack(trk, synthGridRow);
+        if (synthGridCol > maxCol) synthGridCol = maxCol;
+        if (synthGridCol < 0) synthGridCol = 0;
+        return;
+    }
+    if (synthGridRow < 1) synthGridRow = 1;
+    if (synthGridRow > 2) synthGridRow = 2;
+    int maxCol = SynthMaxColForTrack(trk, synthGridRow);
+    if (synthGridCol > maxCol) synthGridCol = maxCol;
+    if (synthGridCol < SynthMinColForTrack(trk, synthGridRow))
+        synthGridCol = SynthMinColForTrack(trk, synthGridRow);
+    if (trk.engineType == ENGINE_SAMPLER && synthGridRow == 2 &&
+        maxCol == 8 && synthGridCol == 2) synthGridCol = 3; // no slices in Grain
+}
+
+static void ClampSynthGridOnSynthPage() {
+    if (currentScreen == SCREEN_SYNTH) ClampSynthGridForTrack(selectedTrack);
+}
+
+// Match selectable columns to the visible engine controls. Repeat timing is
+// handled by the existing caller; this helper only moves one focus step.
+static void NavigateSynthGrid(int rowDelta, int colDelta) {
+    const Track& trk = tracks[selectedTrack];
+    if (rowDelta) synthGridRow = trk.engineType == ENGINE_USB ? 1 : (synthGridRow == 1 ? 2 : 1);
+    if (trk.engineType == ENGINE_USB) synthGridRow = 1;
+    ClampSynthGridForTrack(selectedTrack);
+    const int minCol = SynthMinColForTrack(trk, synthGridRow);
+    const int maxCol = SynthMaxColForTrack(trk, synthGridRow);
+    if (colDelta) {
+        do {
+            synthGridCol += colDelta;
+            if (synthGridCol < minCol) synthGridCol = maxCol;
+            if (synthGridCol > maxCol) synthGridCol = minCol;
+        } while (trk.engineType == ENGINE_SAMPLER && synthGridRow == 2 && maxCol == 8 && synthGridCol == 2);
+    }
+}
+
+static bool TrackFxFocusExists(int type, int row, int col) {
+    if (col == 7 || col == 8) return true; // four master sends
+    if (type == TRACK_FX_TAPE) return col >= 0 && col <= 6;
+    if (type == TRACK_FX_COMB || type == TRACK_FX_FORMANT || type == TRACK_FX_REVERB)
+        return col >= 0 && col <= (row == 1 ? 2 : 1);
+    return false;
+}
+
+static void ClampTrackFxGrid() {
+    if (synthGridRow != 1 && synthGridRow != 3) synthGridRow = 1;
+    if (synthGridCol < 0 || synthGridCol > 8 ||
+        !TrackFxFocusExists(tracks[selectedTrack].trackFxType, synthGridRow, synthGridCol))
+        synthGridCol = 7;
+}
+
+// The same helper is used by the arrow-key handler and the offline UI test.
+static void NavigateTrackFxGrid(int rowDelta, int colDelta) {
+    if (rowDelta) synthGridRow = synthGridRow == 1 ? 3 : 1;
+    const int type = tracks[selectedTrack].trackFxType;
+    if (!TrackFxFocusExists(type, synthGridRow, synthGridCol))
+        synthGridCol = type == TRACK_FX_NONE ? 7 : (synthGridRow == 1 ?
+            (type == TRACK_FX_TAPE ? 6 : 2) : (type == TRACK_FX_TAPE ? 6 : 1));
+    if (colDelta) {
+        do { synthGridCol = (synthGridCol + colDelta + 9) % 9; }
+        while (!TrackFxFocusExists(type, synthGridRow, synthGridCol));
+    }
+}
+
+static void ConfirmEnginePopup() {
+    if (enginePopupTab == 1) {
+        SelectTrackFx(selectedTrack, std::clamp(fxPopupCursor, (int)TRACK_FX_NONE, (int)TRACK_FX_REVERB));
+        const char* feedback[5] = {"FX: NONE", "FX: TAPE", "FX: COMB", "FX: FORMANT", "FX: REVERB"};
+        menuFeedback = feedback[std::clamp(fxPopupCursor, 0, 4)];
+        enginePopupOpen = false;
+        return;
+    }
+    int leng = enginePopupCursor;
+    if (leng < 0 || leng >= LOGICAL_ENGINE_COUNT) leng = LENG_DUAL_OSC;
+    ApplyTrackLogicalEngine(selectedTrack, leng);
+    ClampSynthGridForTrack(selectedTrack);
+    snprintf(g_engineFeedback, sizeof(g_engineFeedback), "ENG: %s", LogicalEngineName(leng));
+    menuFeedback = g_engineFeedback;
+    enginePopupOpen = false;
+}
+
+static void HandleEnginePopupInputs(int encoderTurn, bool encoderButton, bool isShiftDown) {
+    (void)isShiftDown;
+    if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE)) {
+        enginePopupOpen = false;
+        return;
+    }
+    if (IsKeyPressed(KEY_RIGHT)) { enginePopupTab = 1; return; }
+    if (IsKeyPressed(KEY_LEFT)) { enginePopupTab = 0; return; }
+    if (IsActionKeyPressed() || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
+        ConfirmEnginePopup();
+        return;
+    }
+
+    bool encClick = encoderButton && !g_enginePopupEncWasDown;
+    g_enginePopupEncWasDown = encoderButton;
+    if (encClick) {
+        ConfirmEnginePopup();
+        return;
+    }
+
+    int delta = 0;
+    if (IsKeyPressed(KEY_UP))    delta = -1;
+    if (IsKeyPressed(KEY_DOWN))  delta = 1;
+    if (encoderTurn != 0)        delta = (encoderTurn > 0) ? 1 : -1;
+    if (delta != 0) {
+        if (enginePopupTab == 1) {
+            fxPopupCursor = (fxPopupCursor + delta + 5) % 5;
+            return;
         }
-        else if (lfoPopupField == 1 && m.destType == 1) {
-            int step = (delta > 0) ? 1 : ((delta < 0) ? -1 : 0);
-            if (step != 0) {
-                m.destTrack += step;
-                if (m.destTrack < 0) m.destTrack = 7;
-                if (m.destTrack > 7) m.destTrack = 0;
-            }
-        }
-        else if (lfoPopupField == 2 && m.destType != 0) {
-            int step = (delta > 0) ? 1 : ((delta < 0) ? -1 : 0);
-            if (step != 0) {
-                if (m.destType == 1) {
-                    m.destParam += step;
-                    if (m.destParam < DEST_CUTOFF) m.destParam = DEST_TAPE_MIX;
-                    if (m.destParam > DEST_TAPE_MIX)  m.destParam = DEST_CUTOFF;
-                } else if (m.destType == 2) {
-                    m.destParam += step;
-                    if (m.destParam < DEST_REV_MIX) m.destParam = DEST_PAN_MIX;
-                    if (m.destParam > DEST_PAN_MIX)  m.destParam = DEST_REV_MIX;
-                }
-            }
-        }
-        else if (lfoPopupField == 3 && m.destType != 0) {
-            m.depth = std::clamp(m.depth + delta, -99, 99);
-        }
+        enginePopupCursor += delta;
+        while (enginePopupCursor < 0) enginePopupCursor += LOGICAL_ENGINE_COUNT;
+        while (enginePopupCursor >= LOGICAL_ENGINE_COUNT) enginePopupCursor -= LOGICAL_ENGINE_COUNT;
     }
 }
 
@@ -1162,6 +1381,7 @@ static void HandleSettingsHubInputs(int encoderTurn, bool encoderButton, bool is
 
 // Manages real-time value increments and bounds editing for active synth and master FX screens
 static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, bool isShiftDown, bool isCtrlDown, float frameTime) {
+    if (enginePopupOpen) return;
     static float keyRepeatTimer = 0.0f;
     bool triggerAction = false;
     
@@ -1194,10 +1414,12 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
             bool isToggleCol = false;
 
             if (currentScreen == SCREEN_SYNTH) {
-                isVolumeCol = (tracks[selectedTrack].engineType == ENGINE_SYNTH && synthGridCol == 3) ||
+                const Track& volTrk = tracks[selectedTrack];
+                isVolumeCol = (volTrk.engineType == ENGINE_SYNTH && synthGridCol == 3 && !TrackIsComb(volTrk)) ||
                               (synthGridCol == 11) ||
-                              (tracks[selectedTrack].engineType == ENGINE_SAMPLER && synthGridRow == 1 && synthGridCol == 12) ||
-                              (tracks[selectedTrack].engineType == ENGINE_USB && synthGridCol == 1);
+                              (TrackIsComb(volTrk) && synthGridRow == 2 && synthGridCol == 3) ||
+                              (volTrk.engineType == ENGINE_SAMPLER && synthGridRow == 1 && synthGridCol == 12) ||
+                              (volTrk.engineType == ENGINE_USB && synthGridCol == 1);
             }
             else if (currentScreen == SCREEN_TRACK_PARAMS) {
                 // VOY is a toggle (1..4), but PRT (0..99) is a standard continuous range
@@ -1207,7 +1429,7 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
                 }
             }
             else if (currentScreen == SCREEN_PLACEHOLDER) {
-                isToggleCol = (synthGridCol == 1 && synthGridRow == 1);
+                isToggleCol = (tracks[selectedTrack].trackFxType == TRACK_FX_TAPE && synthGridCol == 1 && synthGridRow == 1);
             }
             else if (currentScreen == SCREEN_GLOBAL_FX) {
                 isToggleCol = (synthGridCol == 4 && synthGridRow == 2);
@@ -1293,13 +1515,13 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
 
     if (currentScreen == SCREEN_SYNTH) {
         if (trk.engineType == ENGINE_SAMPLER) {
+            const int sampleAlgo = (isStepLock && sp.algorithm != -1) ? sp.algorithm : trk.algorithm;
+            const bool editingGrain = sampleAlgo == ALGO_GRANULAR;
             if (synthGridRow == 1) {
-                if (synthGridCol == 0) {
-                    if (isStepLock) sp.sampleLoop = (sp.sampleLoop == -1) ? ((trk.sampleLoop == 0) ? 1 : 0) : ((sp.sampleLoop == 0) ? 1 : 0);
-                    else            ToggleTrk(&Track::sampleLoop, 0, 1);
-                }
-                else if (synthGridCol == 1) { if (isStepLock) EditParam(sp.sampleStart, trk.sampleStart, change, 0, 99); else SetTrk(&Track::sampleStart, change, 0, 99); }
+                if (synthGridCol == 1) { if (isStepLock) EditParam(sp.sampleStart, trk.sampleStart, change, 0, 99); else SetTrk(&Track::sampleStart, change, 0, 99); }
                 else if (synthGridCol == 2) { if (isStepLock) EditParam(sp.sampleLength, trk.sampleLength, change, 0, 99); else SetTrk(&Track::sampleLength, change, 0, 99); }
+                else if (synthGridCol == 3 && editingGrain) { if (isStepLock) EditParam(sp.grainPitchScatter, trk.grainPitchScatter, change, 0, 99); else SetTrk(&Track::grainPitchScatter, change, 0, 99); }
+                else if (synthGridCol == 4 && editingGrain) { if (isStepLock) EditParam(sp.grainSpray, trk.grainSpray, change, 0, 99); else SetTrk(&Track::grainSpray, change, 0, 99); }
                 else if (synthGridCol == 3) { if (isStepLock) EditParam(sp.loopStart, trk.loopStart, change, 0, 99); else SetTrk(&Track::loopStart, change, 0, 99); }
                 else if (synthGridCol == 4) { if (isStepLock) EditParam(sp.loopEnd, trk.loopEnd, change, 0, 99); else SetTrk(&Track::loopEnd, change, 0, 99); }
                 else if (synthGridCol == 5) { if (isStepLock) EditParam(sp.attack, trk.attack, change, 0, 99); else SetTrk(&Track::attack, change, 0, 99); }
@@ -1312,14 +1534,13 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
                 else if (synthGridCol == 12){ if (isStepLock) EditParam(sp.volume, trk.volume, change, 0, 99); else SetTrk(&Track::volume, change, 0, 99); }
             }
             else if (synthGridRow == 2) {
-                if (synthGridCol == 0) {
-                    // Lock real algorithm — never abuse filterType for sample↔granular
-                    if (isStepLock) {
-                        int base = (sp.algorithm == -1) ? trk.algorithm : sp.algorithm;
-                        sp.algorithm = (base == ALGO_SAMPLE) ? ALGO_GRANULAR : ALGO_SAMPLE;
-                    } else {
-                        ToggleTrk(&Track::algorithm, ALGO_SAMPLE, ALGO_GRANULAR);
-                    }
+                if (synthGridCol == 0 && editingGrain) {
+                    if (isStepLock) EditParam(sp.grainDirection, trk.grainDirection, change, 0, 2);
+                    else SetTrk(&Track::grainDirection, change, 0, 2);
+                }
+                else if (synthGridCol == 0) {
+                    if (isStepLock) sp.sampleLoop = (sp.sampleLoop == -1) ? ((trk.sampleLoop == 0) ? 1 : 0) : ((sp.sampleLoop == 0) ? 1 : 0);
+                    else            ToggleTrk(&Track::sampleLoop, 0, 1);
                 }
                 else if (synthGridCol == 1) {
                     if (isStepLock) EditParam(sp.sampleSlot, trk.sampleSlot, change, 0, 15);
@@ -1361,6 +1582,34 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
                 if (isStepLock) EditParam(sp.masterVolume, trk.masterVolume, change, 0, 99);
                 else SetTrk(&Track::masterVolume, change, 0, 99);
             }
+        } else if (TrackIsComb(trk)) {
+            if (synthGridRow == 1) {
+                if (synthGridCol == 0)      { if (isStepLock) EditParam(sp.morph, trk.morph, change, 0, 99); else SetTrk(&Track::morph, change, 0, 99); }
+                else if (synthGridCol == 1) { if (isStepLock) EditParam(sp.coarse, trk.coarse, change, -96, 24); else SetTrk(&Track::coarse, change, -96, 24); }
+                else if (synthGridCol == 2) { if (isStepLock) EditParam(sp.fmFeedback, trk.fmFeedback, change, 0, 99); else SetTrk(&Track::fmFeedback, change, 0, 99); }
+                else if (synthGridCol == 3) { if (isStepLock) EditParam(sp.morph2, trk.morph2, change, 0, 99); else SetTrk(&Track::morph2, change, 0, 99); }
+                else if (synthGridCol == 4) { if (isStepLock) EditParam(sp.attack, trk.attack, change, 0, 99); else SetTrk(&Track::attack, change, 0, 99); }
+                else if (synthGridCol == 5) { if (isStepLock) EditParam(sp.decay, trk.decay, change, 0, 99); else SetTrk(&Track::decay, change, 0, 99); }
+                else if (synthGridCol == 6) { if (isStepLock) EditParam(sp.sustain, trk.sustain, change, 0, 99); else SetTrk(&Track::sustain, change, 0, 99); }
+                else if (synthGridCol == 7) { if (isStepLock) EditParam(sp.release, trk.release, change, 0, 99); else SetTrk(&Track::release, change, 0, 99); }
+                else if (synthGridCol == 8) { if (isStepLock) EditParam(sp.pitchSweepDepth, trk.pitchSweepDepth, change, 0, 99); else SetTrk(&Track::pitchSweepDepth, change, 0, 99); }
+                else if (synthGridCol == 9) { if (isStepLock) EditParam(sp.pitchSweepTime, trk.pitchSweepTime, change, 0, 99); else SetTrk(&Track::pitchSweepTime, change, 0, 99); }
+                else if (synthGridCol == 10){ if (isStepLock) EditParam(sp.bitRed, trk.bitRed, change, 0, 99); else SetTrk(&Track::bitRed, change, 0, 99); }
+                else if (synthGridCol == 11){ if (isStepLock) EditParam(sp.masterVolume, trk.masterVolume, change, 0, 99); else SetTrk(&Track::masterVolume, change, 0, 99); }
+            } else if (synthGridRow == 2) {
+                if (synthGridCol == 0)      { if (isStepLock) EditParam(sp.volume2, trk.volume2, change, 0, 99); else SetTrk(&Track::volume2, change, 0, 99); }
+                else if (synthGridCol == 1) { if (isStepLock) EditParam(sp.fine, trk.fine, change, 0, 99); else SetTrk(&Track::fine, change, 0, 99); }
+                else if (synthGridCol == 2) { if (isStepLock) EditParam(sp.fine2, trk.fine2, change, 0, 99); else SetTrk(&Track::fine2, change, 0, 99); }
+                else if (synthGridCol == 3) { if (isStepLock) EditParam(sp.volume, trk.volume, change, 0, 99); else SetTrk(&Track::volume, change, 0, 99); }
+                else if (synthGridCol == 4) { if (isStepLock) EditParam(sp.attack2, trk.attack2, change, 0, 99); else SetTrk(&Track::attack2, change, 0, 99); }
+                else if (synthGridCol == 5) { if (isStepLock) EditParam(sp.decay2, trk.decay2, change, 0, 99); else SetTrk(&Track::decay2, change, 0, 99); }
+                else if (synthGridCol == 6) { if (isStepLock) EditParam(sp.sustain2, trk.sustain2, change, 0, 99); else SetTrk(&Track::sustain2, change, 0, 99); }
+                else if (synthGridCol == 7) { if (isStepLock) EditParam(sp.release2, trk.release2, change, 0, 99); else SetTrk(&Track::release2, change, 0, 99); }
+                else if (synthGridCol == 8) { if (isStepLock) EditParam(sp.noiseAttack, trk.noiseAttack, change, 0, 99); else SetTrk(&Track::noiseAttack, change, 0, 99); }
+                else if (synthGridCol == 9) { if (isStepLock) EditParam(sp.noiseHold, trk.noiseHold, change, 0, 99); else SetTrk(&Track::noiseHold, change, 0, 99); }
+                else if (synthGridCol == 10){ if (isStepLock) EditParam(sp.noiseDecay, trk.noiseDecay, change, 0, 99); else SetTrk(&Track::noiseDecay, change, 0, 99); }
+                else if (synthGridCol == 11){ if (isStepLock) EditParam(sp.noiseVolume, trk.noiseVolume, change, 0, 99); else SetTrk(&Track::noiseVolume, change, 0, 99); }
+            }
         } else {
             if (synthGridRow == 1) {
                 if (synthGridCol == 0)      { if (isStepLock) EditParam(sp.morph, trk.morph, change, 0, 99); else SetTrk(&Track::morph, change, 0, 99); }
@@ -1379,17 +1628,31 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
             else if (synthGridRow == 2) {
                 if (synthGridCol == 0)      { if (isStepLock) EditParam(sp.morph2, trk.morph2, change, 0, 99); else SetTrk(&Track::morph2, change, 0, 99); }
                 else if (synthGridCol == 1) {
-                    if (trk.algorithm == ALGO_CARRIER_MOD) {
+                    const int editAlgo = isStepLock ? ResolveTrackAlgorithm(trk, sp) : trk.algorithm;
+                    if (editAlgo == ALGO_CARRIER_MOD || editAlgo == ALGO_PERC) {
                         int baseC2 = (isStepLock && sp.coarse2 != -1) ? sp.coarse2 : trk.coarse2;
                         int newC2 = std::clamp(baseC2 + ((change > 0) ? 1 : ((change < 0) ? -1 : 0)), 0, 16);
                         if (isStepLock) sp.coarse2 = newC2;
                         else            SetTrk(&Track::coarse2, (change > 0) ? 1 : ((change < 0) ? -1 : 0), 0, 16);
+                    } else if (editAlgo == ALGO_LATEX) {
+                        if (isStepLock) EditParam(sp.coarse2, trk.coarse2, change, 0, 99);
+                        else SetTrk(&Track::coarse2, change, 0, 99);
+                    } else if (editAlgo == ALGO_PRISM) {
+                        if (isStepLock) EditParam(sp.coarse2, trk.coarse2, change, -99, 99);
+                        else SetTrk(&Track::coarse2, change, -99, 99);
+                    } else if (editAlgo == ALGO_RUNG) {
+                        if (isStepLock) EditParam(sp.coarse2, trk.coarse2, change, -96, 24);
+                        else SetTrk(&Track::coarse2, change, -96, 24);
                     } else {
                         if (isStepLock) EditParam(sp.coarse2, trk.coarse2, change, -24, 24);
                         else            SetTrk(&Track::coarse2, change, -24, 24);
                     }
                 }
-                else if (synthGridCol == 2) { if (isStepLock) EditParam(sp.fine2, trk.fine2, change, -99, 99); else SetTrk(&Track::fine2, change, -99, 99); }
+                else if (synthGridCol == 2) {
+                    const int low=(TrackIsPrism(trk)||TrackIsLatex(trk))?0:-99;
+                    if (isStepLock) EditParam(sp.fine2, trk.fine2, change, low, 99);
+                    else SetTrk(&Track::fine2, change, low, 99);
+                }
                 else if (synthGridCol == 3) { if (isStepLock) EditParam(sp.volume2, trk.volume2, change, 0, 99); else SetTrk(&Track::volume2, change, 0, 99); }
                 else if (synthGridCol == 4) { if (isStepLock) EditParam(sp.attack2, trk.attack2, change, 0, 99); else SetTrk(&Track::attack2, change, 0, 99); }
                 else if (synthGridCol == 5) { if (isStepLock) EditParam(sp.decay2, trk.decay2, change, 0, 99); else SetTrk(&Track::decay2, change, 0, 99); }
@@ -1514,25 +1777,44 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
         }
     }
     else if (currentScreen == SCREEN_PLACEHOLDER) {
+        const bool tape = trk.trackFxType == TRACK_FX_TAPE;
+        const bool comb = trk.trackFxType == TRACK_FX_COMB;
+        const bool formant = trk.trackFxType == TRACK_FX_FORMANT;
+        const bool reverb = trk.trackFxType == TRACK_FX_REVERB;
         if (synthGridRow == 1) {
-            if (synthGridCol == 0)      { if (isStepLock) EditParam(sp.tapeMemory, trk.tapeMemory, change, 0, 99); else SetTrk(&Track::tapeMemory, change, 0, 99); }
-            else if (synthGridCol == 1) { if (isStepLock) EditParam(sp.tapeHeads, trk.tapeHeads, change, 1, 4); else SetTrk(&Track::tapeHeads, change, 1, 4); }
-            else if (synthGridCol == 2) { if (isStepLock) EditParam(sp.tapeSpread, trk.tapeSpread, change, 0, 99); else SetTrk(&Track::tapeSpread, change, 0, 99); }
-            else if (synthGridCol == 3) { if (isStepLock) EditParam(sp.tapeSpeed, trk.tapeSpeed, change, 0, 99); else SetTrk(&Track::tapeSpeed, change, 0, 99); }
-            else if (synthGridCol == 4) { if (isStepLock) EditParam(sp.tapeTether, trk.tapeTether, change, 0, 99); else SetTrk(&Track::tapeTether, change, 0, 99); }
-            else if (synthGridCol == 5) { if (isStepLock) EditParam(sp.tapeDrift, trk.tapeDrift, change, 0, 99); else SetTrk(&Track::tapeDrift, change, 0, 99); }
-            else if (synthGridCol == 6) { if (isStepLock) EditParam(sp.tapeDriftRate, trk.tapeDriftRate, change, 0, 99); else SetTrk(&Track::tapeDriftRate, change, 0, 99); }
+            if (tape && synthGridCol == 0)      { if (isStepLock) EditParam(sp.tapeMemory, trk.tapeMemory, change, 0, 99); else SetTrk(&Track::tapeMemory, change, 0, 99); }
+            else if (tape && synthGridCol == 1) { if (isStepLock) EditParam(sp.tapeHeads, trk.tapeHeads, change, 1, 4); else SetTrk(&Track::tapeHeads, change, 1, 4); }
+            else if (tape && synthGridCol == 2) { if (isStepLock) EditParam(sp.tapeSpread, trk.tapeSpread, change, 0, 99); else SetTrk(&Track::tapeSpread, change, 0, 99); }
+            else if (tape && synthGridCol == 3) { if (isStepLock) EditParam(sp.tapeSpeed, trk.tapeSpeed, change, 0, 99); else SetTrk(&Track::tapeSpeed, change, 0, 99); }
+            else if (tape && synthGridCol == 4) { if (isStepLock) EditParam(sp.tapeTether, trk.tapeTether, change, 0, 99); else SetTrk(&Track::tapeTether, change, 0, 99); }
+            else if (tape && synthGridCol == 5) { if (isStepLock) EditParam(sp.tapeDrift, trk.tapeDrift, change, 0, 99); else SetTrk(&Track::tapeDrift, change, 0, 99); }
+            else if (tape && synthGridCol == 6) { if (isStepLock) EditParam(sp.tapeDriftRate, trk.tapeDriftRate, change, 0, 99); else SetTrk(&Track::tapeDriftRate, change, 0, 99); }
+            else if (comb && synthGridCol == 0) { if (isStepLock) EditParam(sp.fxCombTune, trk.fxCombTune, change, 0, 99); else SetTrk(&Track::fxCombTune, change, 0, 99); }
+            else if (comb && synthGridCol == 1) { if (isStepLock) EditParam(sp.fxCombFeedback, trk.fxCombFeedback, change, 0, 99); else SetTrk(&Track::fxCombFeedback, change, 0, 99); }
+            else if (comb && synthGridCol == 2) { if (isStepLock) EditParam(sp.fxCombDamp, trk.fxCombDamp, change, 0, 99); else SetTrk(&Track::fxCombDamp, change, 0, 99); }
+            else if (formant && synthGridCol == 0) { if (isStepLock) EditParam(sp.fxFormVowel, trk.fxFormVowel, change, 0, 99); else SetTrk(&Track::fxFormVowel, change, 0, 99); }
+            else if (formant && synthGridCol == 1) { if (isStepLock) EditParam(sp.fxFormShift, trk.fxFormShift, change, 0, 99); else SetTrk(&Track::fxFormShift, change, 0, 99); }
+            else if (formant && synthGridCol == 2) { if (isStepLock) EditParam(sp.fxFormReso, trk.fxFormReso, change, 0, 99); else SetTrk(&Track::fxFormReso, change, 0, 99); }
+            else if (reverb && synthGridCol == 0) { if (isStepLock) EditParam(sp.fxVerbSize, trk.fxVerbSize, change, 0, 99); else SetTrk(&Track::fxVerbSize, change, 0, 99); }
+            else if (reverb && synthGridCol == 1) { if (isStepLock) EditParam(sp.fxVerbDecay, trk.fxVerbDecay, change, 0, 99); else SetTrk(&Track::fxVerbDecay, change, 0, 99); }
+            else if (reverb && synthGridCol == 2) { if (isStepLock) EditParam(sp.fxVerbDamp, trk.fxVerbDamp, change, 0, 99); else SetTrk(&Track::fxVerbDamp, change, 0, 99); }
             else if (synthGridCol == 7) { if (isStepLock) EditParam(sp.reverbSend, trk.reverbSend, change, 0, 99); else SetTrk(&Track::reverbSend, change, 0, 99); }
             else if (synthGridCol == 8) { if (isStepLock) EditParam(sp.delaySend, trk.delaySend, change, 0, 99); else SetTrk(&Track::delaySend, change, 0, 99); }
         }
         else if (synthGridRow == 3) {
-            if (synthGridCol == 0)      { if (isStepLock) EditParam(sp.tapeFeedback, trk.tapeFeedback, change, 0, 99); else SetTrk(&Track::tapeFeedback, change, 0, 99); }
-            else if (synthGridCol == 1) { if (isStepLock) EditParam(sp.tapeFbSpread, trk.tapeFbSpread, change, 0, 99); else SetTrk(&Track::tapeFbSpread, change, 0, 99); }
-            else if (synthGridCol == 2) { if (isStepLock) EditParam(sp.tapeFbSource, trk.tapeFbSource, change, 0, 99); else SetTrk(&Track::tapeFbSource, change, 0, 99); }
-            else if (synthGridCol == 3) { if (isStepLock) EditParam(sp.tapeFreeze, trk.tapeFreeze, change, 0, 99); else SetTrk(&Track::tapeFreeze, change, 0, 99); }
-            else if (synthGridCol == 4) { if (isStepLock) EditParam(sp.tapeSmearRate, trk.tapeSmearRate, change, 0, 99); else SetTrk(&Track::tapeSmearRate, change, 0, 99); }
-            else if (synthGridCol == 5) { if (isStepLock) EditParam(sp.tapeSmearSize, trk.tapeSmearSize, change, 0, 99); else SetTrk(&Track::tapeSmearSize, change, 0, 99); }
-            else if (synthGridCol == 6) { if (isStepLock) EditParam(sp.tapeMix, trk.tapeMix, change, 0, 99); else SetTrk(&Track::tapeMix, change, 0, 99); }
+            if (tape && synthGridCol == 0)      { if (isStepLock) EditParam(sp.tapeFeedback, trk.tapeFeedback, change, 0, 99); else SetTrk(&Track::tapeFeedback, change, 0, 99); }
+            else if (tape && synthGridCol == 1) { if (isStepLock) EditParam(sp.tapeFbSpread, trk.tapeFbSpread, change, 0, 99); else SetTrk(&Track::tapeFbSpread, change, 0, 99); }
+            else if (tape && synthGridCol == 2) { if (isStepLock) EditParam(sp.tapeFbSource, trk.tapeFbSource, change, 0, 99); else SetTrk(&Track::tapeFbSource, change, 0, 99); }
+            else if (tape && synthGridCol == 3) { if (isStepLock) EditParam(sp.tapeFreeze, trk.tapeFreeze, change, 0, 99); else SetTrk(&Track::tapeFreeze, change, 0, 99); }
+            else if (tape && synthGridCol == 4) { if (isStepLock) EditParam(sp.tapeSmearRate, trk.tapeSmearRate, change, 0, 99); else SetTrk(&Track::tapeSmearRate, change, 0, 99); }
+            else if (tape && synthGridCol == 5) { if (isStepLock) EditParam(sp.tapeSmearSize, trk.tapeSmearSize, change, 0, 99); else SetTrk(&Track::tapeSmearSize, change, 0, 99); }
+            else if (tape && synthGridCol == 6) { if (isStepLock) EditParam(sp.tapeMix, trk.tapeMix, change, 0, 99); else SetTrk(&Track::tapeMix, change, 0, 99); }
+            else if (comb && synthGridCol == 0) { if (isStepLock) EditParam(sp.fxCombDrive, trk.fxCombDrive, change, 0, 99); else SetTrk(&Track::fxCombDrive, change, 0, 99); }
+            else if (comb && synthGridCol == 1) { if (isStepLock) EditParam(sp.fxCombMix, trk.fxCombMix, change, 0, 99); else SetTrk(&Track::fxCombMix, change, 0, 99); }
+            else if (formant && synthGridCol == 0) { if (isStepLock) EditParam(sp.fxFormDrive, trk.fxFormDrive, change, 0, 99); else SetTrk(&Track::fxFormDrive, change, 0, 99); }
+            else if (formant && synthGridCol == 1) { if (isStepLock) EditParam(sp.fxFormMix, trk.fxFormMix, change, 0, 99); else SetTrk(&Track::fxFormMix, change, 0, 99); }
+            else if (reverb && synthGridCol == 0) { if (isStepLock) EditParam(sp.fxVerbDiffuse, trk.fxVerbDiffuse, change, 0, 99); else SetTrk(&Track::fxVerbDiffuse, change, 0, 99); }
+            else if (reverb && synthGridCol == 1) { if (isStepLock) EditParam(sp.fxVerbMix, trk.fxVerbMix, change, 0, 99); else SetTrk(&Track::fxVerbMix, change, 0, 99); }
             else if (synthGridCol == 7) { if (isStepLock) EditParam(sp.saturationSend, trk.saturationSend, change, 0, 99); else SetTrk(&Track::saturationSend, change, 0, 99); }
             else if (synthGridCol == 8) { if (isStepLock) EditParam(sp.autoPanSend, trk.autoPanSend, change, 0, 99); else SetTrk(&Track::autoPanSend, change, 0, 99); }
         }
@@ -1835,10 +2117,39 @@ int main() {
                     continue;
                 }
 
+                if (enginePopupOpen) {
+                    HandleEnginePopupInputs(encoderTurn, encoderButton, isShiftDown);
+                    BeginTextureMode(oledScreen);
+                        ClearBackground(UI_BG);
+                        UIState state = {
+                            currentScreen, selectedTrack, cursorTrack, cursorStep,
+                            currentOctave, tempo, isPlaying, playhead,
+                            synthGridRow, synthGridCol, trackParamsGridCol,
+                            blinkOn, activeNotesString,
+                            systemMenuOpen, systemMenuCursor,
+                            menuFeedback,
+                            systemMenuState, fileBrowserCursor, g_typingBuffer.c_str(), g_typingCursor
+                        };
+                        DrawActiveScreen(state);
+                        DrawEnginePopup(state);
+                    EndTextureMode();
+
+                    UpdateTexture(oledScreen.texture, g_oledCPUPixels);
+                    UpdateOled(oledScreen);
+
+                    BeginDrawing();
+                        Rectangle sourceRec = { 0.0f, 0.0f, (float)oledScreen.texture.width, (float)oledScreen.texture.height };
+                        Rectangle destRec = { 0.0f, 0.0f, (float)WINDOW_WIDTH, (float)WINDOW_HEIGHT };
+                        Vector2 origin = { 0.0f, 0.0f };
+                        DrawTexturePro(oledScreen.texture, sourceRec, destRec, origin, 0.0f, WHITE);
+                    EndDrawing();
+                    continue;
+                }
+
         bool hubWasOpen = settingsHubOpen;
         int hubWasKind = settingsHubKind;
 
-        if (isShiftDown && !isCtrlDown && IsKeyPressed(KEY_X) && !systemMenuOpen && !lfoPopupOpen) {
+        if (isShiftDown && !isCtrlDown && IsKeyPressed(KEY_X) && !systemMenuOpen && !lfoPopupOpen && !enginePopupOpen) {
             if (settingsHubOpen && settingsHubKind == 0) {
                 settingsHubOpen = false;
                 activeStutterKey = -1;
@@ -1855,7 +2166,7 @@ int main() {
             }
         }
 
-        if (isCtrlDown && IsKeyPressed(KEY_PERIOD) && !systemMenuOpen && !lfoPopupOpen) {
+        if (isCtrlDown && IsKeyPressed(KEY_PERIOD) && !systemMenuOpen && !lfoPopupOpen && !enginePopupOpen) {
             if (settingsHubOpen && settingsHubKind == 1) {
                 settingsHubOpen = false;
                 activeStutterKey = -1;
@@ -2000,7 +2311,7 @@ int main() {
                     bool isLfoRowSelected = (currentScreen == SCREEN_TRACK_PARAMS && (synthGridRow == 2 || synthGridRow == 4));
 
                     // Only toggle transport if we aren't in menus, popups, or selecting modal pages
-                    if (!systemMenuOpen && !lfoPopupOpen && !settingsHubOpen && !isLfoRowSelected) {
+                    if (!systemMenuOpen && !lfoPopupOpen && !enginePopupOpen && !settingsHubOpen && !isLfoRowSelected) {
                         isPlaying = !isPlaying;
                     }
                 }
@@ -2022,74 +2333,22 @@ int main() {
         }
 
         if (isShiftDown && !isCtrlDown) {
-            // Shift + E: Swap Engine (synth/sampler only — USB is Shift+T on track 8)
+            // Shift + E: SOUND / FX picker (USB stays Shift+T on track 8)
             if (IsKeyPressed(KEY_E)) {
-                Track& trk = tracks[selectedTrack];
-                if (trk.engineType == ENGINE_USB) {
-                    ToggleTrack8Usb();
-                } else if (trk.engineType == ENGINE_SYNTH) {
-                    trk.engineType = ENGINE_SAMPLER;
-                    trk.algorithm = ALGO_SAMPLE;
-                } else {
-                    trk.engineType = ENGINE_SYNTH;
-                    trk.algorithm = ALGO_PARALLEL;
-                }
+                const Track& trk = tracks[selectedTrack];
+                enginePopupOpen = true;
+                enginePopupTab = 0;
+                g_enginePopupEncWasDown = true;
+                fxPopupCursor = std::clamp(trk.trackFxType, (int)TRACK_FX_NONE, (int)TRACK_FX_REVERB);
+                enginePopupCursor = (trk.engineType == ENGINE_USB)
+                    ? LENG_DUAL_OSC
+                    : LogicalEngineFrom(trk.engineType, trk.algorithm);
             }
             // Shift + T: track 8 USB bonus. Consume T so it does not play live F#.
             if (IsKeyPressed(KEY_T)) {
                 if (selectedTrack == 7)
                     ToggleTrack8Usb();
             }
-            if (tracks[selectedTrack].engineType == ENGINE_USB) {
-                synthGridRow = 1;
-                if (synthGridCol > 1) synthGridCol = 0;
-            }
-            // Shift + R: Switch Engine Algorithm Mode
-            if (IsKeyPressed(KEY_W)) {
-                if (tracks[selectedTrack].engineType == ENGINE_USB) {
-                    // USB has no algorithm cycle
-                } else if (tracks[selectedTrack].engineType == ENGINE_SAMPLER) {
-                    tracks[selectedTrack].algorithm = (tracks[selectedTrack].algorithm == ALGO_SAMPLE) ? ALGO_GRANULAR : ALGO_SAMPLE;
-                } else {
-                    if (tracks[selectedTrack].algorithm == ALGO_PARALLEL) {
-                        tracks[selectedTrack].algorithm = ALGO_CARRIER_MOD;
-                        tracks[selectedTrack].coarse2 = std::clamp(tracks[selectedTrack].coarse2, 0, 16);
-                    } else {
-                        tracks[selectedTrack].algorithm = ALGO_PARALLEL;
-                    }
-                }
-            }
-            
-            // Shift + Backspace: Clear Tracks or Step Lock resets
-                        if (IsKeyPressed(KEY_BACKSPACE)) {
-                            bool isAltHeld = IsKeyDown(KEY_X);
-                            if (isAltHeld) {
-                                tracks[selectedTrack].steps[cursorStep].params.reset();
-                                menuFeedback = "STEP LOCKS CLEARED";
-                            } else {
-                                bool isSequencerPage = (currentScreen == SCREEN_SEQ_1_4 || currentScreen == SCREEN_SEQ_5_8);
-                                if (isSequencerPage) {
-                                    for (int s = 0; s < 16; ++s) {
-                                        Step& step = tracks[selectedTrack].steps[s];
-                                        step.note = -1;  // Replaced empty string with our -1 sentinel
-                                        step.velocity = 0;
-                                        // Removed step.condition = ""; // Deleted legacy string
-                                        step.retrigger = 0;
-                                        step.microtiming = 0;
-                                        step.chordType = 0;
-                                        step.chordNotes[0] = -1;
-                                        step.chordNotes[1] = -1;
-                                        step.chordNotes[2] = -1;
-                                        step.params.reset();
-                                        ChaosSyncSource(selectedTrack, s);
-                                    }
-                                    menuFeedback = "TRACK TRIGS CLEARED";
-                                } else {
-                                    ResetTrackToDefault(selectedTrack);
-                                    menuFeedback = "TRACK SOUND DEFAULTED";
-                                }
-                            }
-                        }
         }
 
         // --- TRACK MUTE / SOLO CONTROL ENGINE ---
@@ -2189,32 +2448,9 @@ int main() {
             }
         }
 
-        // Shift + Backspace: Clear active page trigs/parameter locks
-        // Locate Clear Page (Shift + Backspace) inside main's loop:
-        // Shift + Backspace: Clear active page trigs/parameter locks
-        if (IsKeyPressed(KEY_BACKSPACE) && isShiftDown && !isCtrlDown) {
-            bool isSequencerPage = (currentScreen == SCREEN_SEQ_1_4 || currentScreen == SCREEN_SEQ_5_8);
-            int startStep = activePage * 16;
-
-            if (isSequencerPage) {
-                for (int s = startStep; s < startStep + 16; ++s) {
-                    Step& step = tracks[selectedTrack].steps[s];
-                    step.note = -1;                  // Change empty string to -1 sentinel
-                    step.velocity = 0;
-                    // Removed step.condition = "";  // Deleted dead weight field
-                    step.retrigger = 0;
-                    step.microtiming = 0;
-                    step.params.reset();
-                    ChaosSyncSource(selectedTrack, s);
-                }
-                menuFeedback = (activePage == 0) ? "PAGE 1 TRIGS RESET" : "PAGE 2 TRIGS RESET";
-                    } else {
-                        for (int s = startStep; s < startStep + 16; ++s) {
-                            tracks[selectedTrack].steps[s].params.reset();
-                        }
-                        menuFeedback = (activePage == 0) ? "PAGE 1 PARAM LOCKS RESET" : "PAGE 2 PARAM LOCKS RESET";
-                    }
-                }
+        // X modifies the clear gesture to affect only the selected step.
+        if (IsKeyPressed(KEY_BACKSPACE) && isShiftDown && !isCtrlDown)
+            ClearShiftBackspace(IsKeyDown(KEY_X));
 
         // Octave modification via Comma/Period (Only un-shifted)
         if (!isCtrlDown && !isShiftDown) {
@@ -2423,6 +2659,7 @@ int main() {
         }
 
         // --- MANAGE GRID PARAMETER CONTROLS ---
+        ClampSynthGridOnSynthPage();
         HandleParameterEditingInput(encoderTurn, encoderButton, isShiftDown, isCtrlDown, GetFrameTime());
 
         // --- NAVIGATION INTERCEPT FOR SCREENS (Ctrl + Keys) ---
@@ -2489,14 +2726,10 @@ int main() {
                     if (IsKeyDown(KEY_DOWN))  cursorTrack = (cursorTrack + 1) % 4;
                     
                     if (IsKeyDown(KEY_LEFT)) {
-                        cursorStep--;
-                        if (cursorStep < 0) cursorStep = 31;
-                        activePage = cursorStep / 16;
+                        MoveStepCursor(-1);
                     }
                     if (IsKeyDown(KEY_RIGHT)) {
-                        cursorStep++;
-                        if (cursorStep > 31) cursorStep = 0;
-                        activePage = cursorStep / 16;
+                        MoveStepCursor(1);
                     }
                 }
 
@@ -2510,69 +2743,29 @@ int main() {
                 if (triggerNav) {
                     bool isAltHeld = IsKeyDown(KEY_X) && !isShiftDown && !isCtrlDown;
                     if (isAltHeld) {
-                        if (IsKeyDown(KEY_LEFT))  cursorStep = (cursorStep - 1 + 16) % 16;
-                        if (IsKeyDown(KEY_RIGHT)) cursorStep = (cursorStep + 1) % 16;
+                        if (IsKeyDown(KEY_LEFT))  MoveStepCursor(-1);
+                        if (IsKeyDown(KEY_RIGHT)) MoveStepCursor(1);
                     } else {
-                        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_DOWN)) {
-                            if (tracks[selectedTrack].engineType == ENGINE_USB) {
-                                synthGridRow = 1;
-                            } else {
-                                synthGridRow = (synthGridRow == 1) ? 2 : 1;
-                            }
-                            int maxCol = 11;
-                            if (tracks[selectedTrack].engineType == ENGINE_USB) {
-                                maxCol = 1;
-                            } else if (tracks[selectedTrack].engineType == ENGINE_SAMPLER) {
-                                if (synthGridRow == 1) maxCol = 12;
-                                else if (synthGridRow == 2) maxCol = 8;
-                            }
-                            if (synthGridCol > maxCol) {
-                                synthGridCol = maxCol;
-                            }
-                        }
-                        
-                        int maxCol = 11;
-                        if (tracks[selectedTrack].engineType == ENGINE_USB) {
-                            synthGridRow = 1;
-                            maxCol = 1;
-                        } else if (tracks[selectedTrack].engineType == ENGINE_SAMPLER) {
-                            if (synthGridRow == 1)      maxCol = 12;
-                            else if (synthGridRow == 2) maxCol = 8;
-                        }
-
-                        if (synthGridRow > 0) {
-                            if (IsKeyDown(KEY_LEFT)) {
-                                synthGridCol--;
-                                if (synthGridCol < 0) synthGridCol = maxCol;
-                            }
-                            if (IsKeyDown(KEY_RIGHT)) {
-                                synthGridCol++;
-                                if (synthGridCol > maxCol) synthGridCol = 0;
-                            }
-                        }
+                        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_DOWN)) NavigateSynthGrid(1, 0);
+                        if (IsKeyDown(KEY_LEFT)) NavigateSynthGrid(0, -1);
+                        if (IsKeyDown(KEY_RIGHT)) NavigateSynthGrid(0, 1);
                     }
                 }
             }
             else if (currentScreen == SCREEN_TRACK_PARAMS) {
                             if (IsActionKeyPressed()) {
                                 if (synthGridRow == 2) {
-                                    lfoPopupOpen = true;
-                                    lfoPopupLfoIdx = 0;
-                                    lfoPopupSlot = 0;
-                                    lfoPopupField = 0;
+                                    OpenLfoPopup(0, encoderButton);
                                 } else if (synthGridRow == 4) {
-                                    lfoPopupOpen = true;
-                                    lfoPopupLfoIdx = 1;
-                                    lfoPopupSlot = 0;
-                                    lfoPopupField = 0;
+                                    OpenLfoPopup(1, encoderButton);
                                 }
                             }
 
                 if (triggerNav) {
                     bool isAltHeld = IsKeyDown(KEY_X) && !isShiftDown && !isCtrlDown;
                     if (isAltHeld) {
-                        if (IsKeyDown(KEY_LEFT))  cursorStep = (cursorStep - 1 + 16) % 16;
-                        if (IsKeyDown(KEY_RIGHT)) cursorStep = (cursorStep + 1) % 16;
+                        if (IsKeyDown(KEY_LEFT))  MoveStepCursor(-1);
+                        if (IsKeyDown(KEY_RIGHT)) MoveStepCursor(1);
                     } else {
                         if (IsKeyDown(KEY_UP)) {
                             synthGridRow--;
@@ -2599,20 +2792,12 @@ int main() {
                 if (triggerNav) {
                     bool isAltHeld = IsKeyDown(KEY_X) && !isShiftDown && !isCtrlDown;
                     if (isAltHeld) {
-                        if (IsKeyDown(KEY_LEFT))  cursorStep = (cursorStep - 1 + 16) % 16;
-                        if (IsKeyDown(KEY_RIGHT)) cursorStep = (cursorStep + 1) % 16;
+                        if (IsKeyDown(KEY_LEFT))  MoveStepCursor(-1);
+                        if (IsKeyDown(KEY_RIGHT)) MoveStepCursor(1);
                     } else {
-                        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_DOWN)) {
-                            synthGridRow = (synthGridRow == 1) ? 3 : 1;
-                        }
-                        if (IsKeyDown(KEY_LEFT)) {
-                            synthGridCol--;
-                            if (synthGridCol < 0) synthGridCol = 8;
-                        }
-                        if (IsKeyDown(KEY_RIGHT)) {
-                            synthGridCol++;
-                            if (synthGridCol > 8) synthGridCol = 0;
-                        }
+                        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_DOWN)) NavigateTrackFxGrid(1, 0);
+                        if (IsKeyDown(KEY_LEFT)) NavigateTrackFxGrid(0, -1);
+                        if (IsKeyDown(KEY_RIGHT)) NavigateTrackFxGrid(0, 1);
                     }
                 }
             }
@@ -2620,8 +2805,8 @@ int main() {
                 if (triggerNav) {
                     bool isAltHeld = IsKeyDown(KEY_X) && !isShiftDown && !isCtrlDown;
                     if (isAltHeld) {
-                        if (IsKeyDown(KEY_LEFT))  cursorStep = (cursorStep - 1 + 16) % 16;
-                        if (IsKeyDown(KEY_RIGHT)) cursorStep = (cursorStep + 1) % 16;
+                        if (IsKeyDown(KEY_LEFT))  MoveStepCursor(-1);
+                        if (IsKeyDown(KEY_RIGHT)) MoveStepCursor(1);
                     } else {
                         if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_DOWN)) {
                             synthGridRow = (synthGridRow == 1) ? 2 : 1;
@@ -2638,6 +2823,11 @@ int main() {
                 }
             }
         }
+
+        if (currentScreen == SCREEN_PLACEHOLDER) ClampTrackFxGrid();
+
+        // Track/step/algorithm changes can shrink the visible engine controls.
+        ClampSynthGridOnSynthPage();
 
         // --- DRAW VIRTUAL OLED FRAMEBUFFER ---
         CpuClearBackground(UI_BG);
@@ -2656,8 +2846,10 @@ int main() {
         // Focus captures are only trusted for the frame they arrive in.
         UiBeginFocusCapture();
         DrawActiveScreen(state);
+        if (enginePopupOpen)
+            DrawEnginePopup(state);
 
-        // Drawn last so it sits above whatever screen is active.
+        // Keep numeric feedback available while editing the single-screen grid.
         DrawEditOverlay(CurrentFocusId());
 
         UpdateTexture(oledScreen.texture, g_oledCPUPixels);

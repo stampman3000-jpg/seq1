@@ -122,6 +122,7 @@ void SamplerVoice::Trigger(const int16_t* buffer, uint32_t length, float pitchCo
             }
         }
         samplesSinceLastGrain = 99999;
+        lastAlgorithm = -1;
 
     // Auto-Gate Timer Initialization
            if (isSeq) {
@@ -155,7 +156,20 @@ float SamplerVoice::Process(int trackIdx) {
     if (stepIdx < 0) stepIdx = 0;
     const StepParams& sp = trk.steps[stepIdx].params;
     int loopMode = (sp.sampleLoop == -1) ? trk.sampleLoop : sp.sampleLoop;
-    int algo = GetParam(sp.algorithm, trk.algorithm);
+    int algo = SanitizeAlgorithm(ENGINE_SAMPLER, GetParam(sp.algorithm, trk.algorithm));
+
+    if (algo != lastAlgorithm) {
+        if (lastAlgorithm == ALGO_GRANULAR) {
+            for (Grain& grain : grainPool) if (grain.active) {
+                grain.active = false;
+                --g_globalActiveGrains;
+            }
+        }
+        // The block update below may change the cached interval on this frame.
+        // Force a first grain immediately using a non-overflowing sentinel.
+        if (algo == ALGO_GRANULAR) samplesSinceLastGrain = UINT32_MAX - 1u;
+        lastAlgorithm = algo;
+    }
 
     // 1. Process the Auto-Gate Timer
     if (useGateTimer) {
@@ -214,7 +228,7 @@ float SamplerVoice::Process(int trackIdx) {
     }
 
     // 1. Process Volume Envelope
-     float effectiveSustain = (loopMode == 1 || trk.algorithm == ALGO_GRANULAR) ? envSusLevel : 0.0f;
+     float effectiveSustain = (loopMode == 1 || algo == ALGO_GRANULAR) ? envSusLevel : 0.0f;
 
      switch (stage) {
          case ENV_ATTACK:
@@ -301,13 +315,6 @@ float SamplerVoice::Process(int trackIdx) {
     if (filterUpdateCounter >= 64) {
         filterUpdateCounter = 0;
         
-        // Recalculate granular spawn interval once per block (Modulated by LFO)
-        float rawDensity = GetParam(sp.grainDensity, trk.grainDensity) + modGranDensOffset;
-        float clampedDensity = std::clamp(rawDensity, 0.0f, 99.0f);
-        float normDensity = clampedDensity / 99.0f;
-        float spawnIntervalSec = 0.0015f + (1.0f - normDensity) * 0.1485f;
-        cachedSpawnIntervalSamples = (uint32_t)(spawnIntervalSec * g_sampleRate);
-
         // Recalculate envelope parameters at block rate instead of per sample
         float invSampleRate = 1.0f / (float)g_sampleRate;
 
@@ -324,6 +331,14 @@ float SamplerVoice::Process(int trackIdx) {
         modGranSizeOffset = tm.granSize;
         modGranDensOffset = tm.granDens;
         modGranScatOffset = tm.granScat;
+
+        // Recalculate granular spawn interval once per block (Modulated by LFO)
+        float rawDensity = GetParam(sp.grainDensity, trk.grainDensity) + modGranDensOffset;
+        float clampedDensity = std::clamp(rawDensity, 0.0f, 99.0f);
+        float normDensity = clampedDensity / 99.0f;
+        float spawnIntervalSec = 0.0015f + (1.0f - normDensity) * 0.1485f;
+        cachedSpawnIntervalSamples = (uint32_t)(spawnIntervalSec * g_sampleRate);
+
 
         envAtkRate = invSampleRate / GetEnvTime((float)GetParam(sp.attack, trk.attack));
         float decTime = GetEnvTime((float)GetParam(sp.decay, trk.decay) + modDecayOffset);
@@ -401,7 +416,9 @@ float SamplerVoice::Process(int trackIdx) {
 
     // 7. Apply the smoothed volume fader, velocity scaling, and choke after non-linear processing.
     // We apply a standard 2.0f level-matching scalar to balance with the virtual analog synths.
-    return filtered * smoothVol * velocityScale * chokeVolume * 2.0f;
+    const float output = filtered * smoothVol * velocityScale * chokeVolume * 2.0f;
+    // Granular-only +3 dB clean trim, after the shared nonlinear/filter stages.
+    return algo == ALGO_GRANULAR ? output * 1.41253754f : output;
 }
 
 float SamplerVoice::ProcessStandard(const Track& trk, const StepParams& sp) {
@@ -512,149 +529,98 @@ float SamplerVoice::ProcessStandard(const Track& trk, const StepParams& sp) {
 
 float SamplerVoice::ProcessGranular(const Track& trk, const StepParams& sp) {
     if (sampleBuffer == nullptr || sampleLengthSamples == 0) return 0.0f;
-
-    // 1. Process continuous grain-spawning rate using pre-cached interval
-    samplesSinceLastGrain++;
-    if (samplesSinceLastGrain >= cachedSpawnIntervalSamples) {
+    if (++samplesSinceLastGrain >= cachedSpawnIntervalSamples) {
         samplesSinceLastGrain = 0;
         SpawnGrain(trk, sp);
     }
 
-    // 2. Process and sum all active grains
-    float sumGrains = 0.0f;
-    int activeGrainsCount = 0;
-
-    for (int i = 0; i < MAX_GRAINS; ++i) {
-        Grain& g = grainPool[i];
-        if (g.active) {
-            // Calculate the exact floating-point read position
-            float readPos = (g.playbackSpeed < 0.0f) ?
-                ((float)g.startSample - g.currentOffset) :
-                ((float)g.startSample + g.currentOffset);
-
-            // Safe boundary clamping: we clamp up to (length - 1.0001f)
-            // to make sure our index+1 offset remains within legal memory limits.
-            float maxLimit = (float)sampleLengthSamples - 1.0001f;
-            if (maxLimit < 0.0f) maxLimit = 0.0f;
-            if (readPos < 0.0f) readPos = 0.0f;
-            if (readPos > maxLimit) readPos = maxLimit;
-
-            // Determine floor index and fractional remainder
-            int32_t idx0 = (int32_t)readPos;
-            int32_t idx1 = idx0 + 1;
-            float frac = readPos - (float)idx0;
-
-            // Defensive safety check
-            if (idx1 >= (int32_t)sampleLengthSamples) {
-                idx1 = sampleLengthSamples - 1;
-            }
-
-            // Read the two closest samples
-            float sample0 = sampleBuffer[idx0] / 32768.0f;
-            float sample1 = sampleBuffer[idx1] / 32768.0f;
-
-            // Perform a smooth linear interpolation between the two points
-            float sample = sample0 + frac * (sample1 - sample0);
-
-            // Scale by parabolic window (highly efficient approximation of sine)
-            float progress = g.currentOffset / (float)g.durationSamples;
-            float window = 4.0f * progress * (1.0f - progress);
-
-            sumGrains += sample * window;
-
-            // CHANGED: Increment offset using float addition (no longer truncating to uint32_t)
-            g.currentOffset += std::abs(g.playbackSpeed);
-            
-            if (g.currentOffset >= (float)g.durationSamples) {
-                g.active = false; // Grain finished
-                g_globalActiveGrains--; // Decrement global count
-            }
-            activeGrainsCount++;
+    float sum = 0.0f;
+    float windowEnergy = 0.0f;
+    for (Grain& grain : grainPool) {
+        if (!grain.active) continue;
+        if (grain.durationSamples < 2 || grain.regionEnd <= grain.regionStart) {
+            grain.active = false;
+            --g_globalActiveGrains;
+            continue;
+        }
+        // Read position advances with pitch, while the grain's window advances
+        // in output samples. SIZE therefore means the same time at every pitch.
+        float relative = (float)(grain.startSample - grain.regionStart)
+            + (grain.playbackSpeed < 0.0f ? -grain.currentOffset : grain.currentOffset);
+        float regionLength = (float)(grain.regionEnd - grain.regionStart);
+        relative -= floorf(relative * grain.regionInvLength) * regionLength;
+        // Guard floating-point cancellation at very high playback speeds.
+        relative = std::clamp(relative, 0.0f, std::max(0.0f, regionLength - 0.0001f));
+        uint32_t index0 = grain.regionStart + (uint32_t)relative;
+        index0 = std::min(index0, grain.regionEnd - 1);
+        uint32_t index1 = index0 + 1;
+        if (index1 >= grain.regionEnd) index1 = grain.regionStart;
+        float frac = relative - floorf(relative);
+        float a = sampleBuffer[index0] / 32768.0f;
+        float b = sampleBuffer[index1] / 32768.0f;
+        float sample = a + frac * (b - a);
+        float progress = (float)grain.ageSamples / (float)(grain.durationSamples - 1);
+        float window = 4.0f * progress * (1.0f - progress);
+        sum += sample * window;
+        windowEnergy += window * window;
+        grain.currentOffset += fabsf(grain.playbackSpeed);
+        if (++grain.ageSamples >= grain.durationSamples) {
+            grain.active = false;
+            --g_globalActiveGrains;
         }
     }
-
-    // Normalize overlapping grains using Root-Mean-Square scaling to maintain stable volume
-    return activeGrainsCount > 0 ? sumGrains / sqrtf((float)activeGrainsCount) : 0.0f;
+    // Constant-power overlap compensation uses the energy of the windows,
+    // rather than counting near-silent newborn/dying grains as full grains.
+    // The floor preserves the fade of sparse grains instead of normalizing it
+    // away. Sample amplitude is deliberately not auto-normalized.
+    return sum / sqrtf(std::max(1.0f, windowEnergy));
 }
 
 void SamplerVoice::SpawnGrain(const Track& trk, const StepParams& sp) {
-    // If we have hit our global active budget limit, reject the spawn to protect the DSP loop
-    if (g_globalActiveGrains >= MAX_GLOBAL_GRAINS) {
-        return;
-    }
+    if (g_globalActiveGrains >= MAX_GLOBAL_GRAINS || sampleLengthSamples == 0) return;
+    float startValue = std::clamp(GetParam(sp.sampleStart, trk.sampleStart) + modSampStartOffset, 0.0f, 99.0f);
+    uint32_t regionStart = (uint32_t)(startValue / 99.0f * sampleLengthSamples);
+    uint32_t length = (uint32_t)(std::clamp((float)GetParam(sp.sampleLength, trk.sampleLength),0.0f,99.0f) / 99.0f * sampleLengthSamples);
+    uint32_t regionEnd = (uint32_t)std::min((uint64_t)sampleLengthSamples, (uint64_t)regionStart + length);
+    if (regionStart >= regionEnd) return;
+    const uint32_t regionLength = regionEnd - regionStart;
 
-    // Look for an inactive slot in our pre-allocated pool
-    for (int i = 0; i < MAX_GRAINS; ++i) {
-        if (!grainPool[i].active) {
-            Grain& g = grainPool[i];
-            
-            // 1. Linear base playhead position modulated by LFO offset
-            float normPos = std::clamp(GetParam(sp.grainPosition, trk.grainPosition) + modMorphOffset, 0.0f, 99.0f) / 99.0f;
-            uint32_t baseStart = (uint32_t)(normPos * sampleLengthSamples);
-
-            // 2. Playhead Position Scatter (Modulated by LFO)
-                        float rawScatter = GetParam(sp.grainScatter, trk.grainScatter) + modGranScatOffset;
-                        int scatter = std::clamp((int)rawScatter, 0, 99);
-            if (scatter > 0) {
-                int maxScatterSamples = (int)((scatter / 99.0f) * sampleLengthSamples);
-                // Compute random offset using lock-free PRNG
-                int range = maxScatterSamples * 2;
-                int randomOffset = (range > 0) ? (int)(FastRand(randomSeed) % range) - maxScatterSamples : 0;
-                baseStart = (uint32_t)std::clamp((int)baseStart + randomOffset, 0, (int)sampleLengthSamples - 1);
-            }
-
-            // 3. Duration (Size) of grain (Modulated by LFO)
-                        float rawSizeVal = GetParam(sp.grainSize, trk.grainSize) + modGranSizeOffset;
-                        float normSize = std::clamp(rawSizeVal, 0.0f, 99.0f) / 99.0f;
-            float durationSec = 0.002f + normSize * 0.998f;
-            g.durationSamples = (uint32_t)(durationSec * g_sampleRate);
-
-            // Speed matching pitch CRS / FINE modulated by envelope, keyboard tracking, and LFO modulation
-            float baseSpeed = 32000.0f / (float)g_sampleRate;
-            float fine2Mod = std::clamp(GetParam(sp.fine2, trk.fine2) + modFineOffset, -99.0f, 99.0f);
-            float semitoneOffset = notePitchOffset + GetParam(sp.sampleTune, trk.sampleTune) + (fine2Mod / 100.0f) + modPitchOffset;
-            float speedFactor = baseSpeed * pitchModFactor * powf(2.0f, semitoneOffset / 12.0f);
-            
-            // Apply randomized micro-pitch detuning (drift) based on Scatter
-            if (scatter > 0) {
-                float maxPitchScatter = (scatter / 99.0f) * 1.5f; // Up to +/- 1.5 semitones of detuning
-                float pitchOffset = (FastRandFloat(randomSeed) * (maxPitchScatter * 2.0f)) - maxPitchScatter;
-                speedFactor *= powf(2.0f, pitchOffset / 12.0f);
-            }
-
-            // --- HARMONIC SHIMMER OCTAVE SPRAY ---
-            // As Scatter increases, trigger grains on harmonically shifted perfect intervals!
-            uint32_t pitchRoll = FastRand(randomSeed) % 100;
-            if (scatter > 75) {
-                if (pitchRoll < 20)      speedFactor *= 2.0f;    // +1 Octave
-                else if (pitchRoll < 35) speedFactor *= 0.5f;    // -1 Octave
-                else if (pitchRoll < 50) speedFactor *= 1.5f;    // Perfect 5th
-                else if (pitchRoll < 60) speedFactor *= 1.333f;  // Perfect 4th
-            } else if (scatter > 50) {
-                if (pitchRoll < 25)      speedFactor *= 2.0f;    // +1 Octave
-                else if (pitchRoll < 40) speedFactor *= 0.5f;    // -1 Octave
-            } else if (scatter > 25) {
-                if (pitchRoll < 20)      speedFactor *= 2.0f;    // +1 Octave
-            }
-
-            // --- GHOSTLY REVERSED GRAIN SWEEPS ---
-            // If grain size is large, we have a randomized chance (up to 40% at max size) of reading backward
-            bool reverse = false;
-            if (normSize > 0.40f) {
-                uint32_t revRoll = FastRand(randomSeed) % 100;
-                float revProbability = (normSize - 0.40f) * (40.0f / 0.60f); // Scales up to 40%
-                if (revRoll < (uint32_t)revProbability) {
-                    reverse = true;
-                }
-            }
-
-            g.playbackSpeed = reverse ? -speedFactor : speedFactor;
-            g.startSample = baseStart;
-            g.currentOffset = 0.0f;
-            g.active = true;
-            g_globalActiveGrains++; // Increment global budget
-            break;
+    for (Grain& grain : grainPool) {
+        if (grain.active) continue;
+        float position = std::clamp(GetParam(sp.grainPosition, trk.grainPosition) + modMorphOffset, 0.0f, 99.0f) / 99.0f;
+        int64_t start = regionStart + (uint32_t)(position * (regionLength - 1));
+        int scatter = std::clamp((int)(GetParam(sp.grainScatter, trk.grainScatter) + modGranScatOffset), 0, 99);
+        if (scatter > 0 && regionLength > 1) {
+            const int maxScatter = (int)(scatter / 99.0f * (regionLength - 1));
+            const uint32_t range = (uint32_t)maxScatter * 2u + 1u;
+            start += (int64_t)(FastRand(randomSeed) % range) - maxScatter;
         }
+        grain.startSample = (uint32_t)std::clamp(start, (int64_t)regionStart, (int64_t)regionEnd - 1);
+        grain.regionStart = regionStart;
+        grain.regionEnd = regionEnd;
+        grain.regionInvLength = 1.0f / (float)regionLength;
+        float size = std::clamp(GetParam(sp.grainSize, trk.grainSize) + modGranSizeOffset, 0.0f, 99.0f) / 99.0f;
+        grain.durationSamples = std::max(2u, (uint32_t)((0.002f + size * 0.998f) * g_sampleRate));
+        grain.ageSamples = 0;
+        grain.currentOffset = 0.0f;
+
+        float fine = std::clamp(GetParam(sp.fine2, trk.fine2) + modFineOffset, -99.0f, 99.0f);
+        float semitones = notePitchOffset + GetParam(sp.sampleTune, trk.sampleTune) + fine / 100.0f + modPitchOffset;
+        // Pitch drift and harmonic spray are independent explicit controls.
+        const int drift = std::clamp(GetParam(sp.grainPitchScatter, trk.grainPitchScatter),0,99);
+        if (drift > 0) semitones += (FastRandFloat(randomSeed)*2.0f-1.0f) * (drift/99.0f)*1.5f;
+        float speed = (32000.0f / (float)g_sampleRate) * pitchModFactor * powf(2.0f, semitones / 12.0f);
+        const int spray = std::clamp(GetParam(sp.grainSpray, trk.grainSpray),0,99);
+        if (spray > 0 && FastRandFloat(randomSeed) < (spray/99.0f)*0.6f) {
+            constexpr float intervals[]={0.5f,1.333333333f,1.5f,2.0f};
+            speed *= intervals[(FastRand(randomSeed)>>16)%4u];
+        }
+        const int direction = std::clamp(GetParam(sp.grainDirection, trk.grainDirection),0,2);
+        const bool reverse = direction==1 || (direction==2 && (FastRand(randomSeed)>>31)!=0);
+        grain.playbackSpeed = reverse ? -speed : speed;
+        grain.active = true;
+        ++g_globalActiveGrains;
+        return;
     }
 }
 bool IsSamplerVoiceActive(int trackIdx, int voiceIdx) {

@@ -1,6 +1,7 @@
 #include "Globals.hpp"
 #include "Chaos.hpp"
 #include "Audio_Engine.hpp"
+#include "Sampler_Engine.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cerrno>
@@ -62,7 +63,7 @@ static void ReadTrackGroove(std::ifstream& file, Track& trk, int ver) {
     }
 }
 
-// Complete StepParams serialize list (format v2). Order must match ReadStepParams.
+// Complete StepParams serialize list. New versions append after all earlier fields.
 static void WriteStepParams(std::ofstream& file, const StepParams& sp) {
     file << sp.polyMode << "\n";
     file << sp.morph << "\n" << sp.coarse << "\n" << sp.fine << "\n" << sp.volume << "\n";
@@ -85,9 +86,30 @@ static void WriteStepParams(std::ofstream& file, const StepParams& sp) {
          << sp.tapeTether << "\n" << sp.tapeDrift << "\n" << sp.tapeDriftRate << "\n" << sp.tapeFeedback << "\n"
          << sp.tapeFbSpread << "\n" << sp.tapeFbSource << "\n" << sp.tapeFreeze << "\n" << sp.tapeSmearRate << "\n"
          << sp.tapeSmearSize << "\n" << sp.tapeMix << "\n";
+    file << sp.grainDirection << "\n" << sp.grainPitchScatter << "\n" << sp.grainSpray << "\n";
+    file << sp.fxCombTune << "\n" << sp.fxCombFeedback << "\n" << sp.fxCombDamp << "\n"
+         << sp.fxCombDrive << "\n" << sp.fxCombMix << "\n";
+    file << sp.fxFormVowel << "\n" << sp.fxFormShift << "\n" << sp.fxFormReso << "\n"
+         << sp.fxFormDrive << "\n" << sp.fxFormMix << "\n";
+    file << sp.fxVerbSize << "\n" << sp.fxVerbDecay << "\n" << sp.fxVerbDamp << "\n"
+         << sp.fxVerbDiffuse << "\n" << sp.fxVerbMix << "\n";
 }
 
-static bool ReadStepParams(std::ifstream& file, StepParams& sp) {
+static void WriteV8TrackFxTail(std::ofstream& file, const Track& trk) {
+    file << trk.fxFormVowel << "\n" << trk.fxFormShift << "\n" << trk.fxFormReso << "\n"
+         << trk.fxFormDrive << "\n" << trk.fxFormMix << "\n";
+    file << trk.fxVerbSize << "\n" << trk.fxVerbDecay << "\n" << trk.fxVerbDamp << "\n"
+         << trk.fxVerbDiffuse << "\n" << trk.fxVerbMix << "\n";
+}
+
+// Version 9 restores previously omitted track-level sound controls. Step
+// overrides already existed in the original step block, so it is unchanged.
+static void WriteV9TrackSoundTail(std::ofstream& file, const Track& trk) {
+    file << trk.pitchSweepDepth << "\n" << trk.pitchSweepTime << "\n"
+         << trk.bitRed << "\n" << trk.glideTime << "\n";
+}
+
+static bool ReadStepParams(std::ifstream& file, StepParams& sp, int ver) {
     if (!(file >> sp.polyMode)) return false;
     if (!(file >> sp.morph >> sp.coarse >> sp.fine >> sp.volume)) return false;
     if (!(file >> sp.attack >> sp.decay >> sp.sustain >> sp.release)) return false;
@@ -109,6 +131,28 @@ static bool ReadStepParams(std::ifstream& file, StepParams& sp) {
               >> sp.tapeTether >> sp.tapeDrift >> sp.tapeDriftRate >> sp.tapeFeedback
               >> sp.tapeFbSpread >> sp.tapeFbSource >> sp.tapeFreeze >> sp.tapeSmearRate
               >> sp.tapeSmearSize >> sp.tapeMix)) return false;
+    if (ver >= 6) {
+        if (!(file >> sp.grainDirection >> sp.grainPitchScatter >> sp.grainSpray)) return false;
+    } else {
+        sp.grainDirection = -1;
+        sp.grainPitchScatter = -1;
+        sp.grainSpray = -1;
+    }
+    if (ver >= 7) {
+        if (!(file >> sp.fxCombTune >> sp.fxCombFeedback >> sp.fxCombDamp
+                  >> sp.fxCombDrive >> sp.fxCombMix)) return false;
+    } else {
+        sp.fxCombTune = sp.fxCombFeedback = sp.fxCombDamp = sp.fxCombDrive = sp.fxCombMix = -1;
+    }
+    if (ver >= 8) {
+        if (!(file >> sp.fxFormVowel >> sp.fxFormShift >> sp.fxFormReso
+                  >> sp.fxFormDrive >> sp.fxFormMix >> sp.fxVerbSize
+                  >> sp.fxVerbDecay >> sp.fxVerbDamp >> sp.fxVerbDiffuse
+                  >> sp.fxVerbMix)) return false;
+    } else {
+        sp.fxFormVowel = sp.fxFormShift = sp.fxFormReso = sp.fxFormDrive = sp.fxFormMix = -1;
+        sp.fxVerbSize = sp.fxVerbDecay = sp.fxVerbDamp = sp.fxVerbDiffuse = sp.fxVerbMix = -1;
+    }
     return true;
 }
 
@@ -156,7 +200,7 @@ static void ClampModSlots(ModSlot slots[3]) {
     for (int i = 0; i < 3; ++i) {
         slots[i].destType = std::clamp(slots[i].destType, 0, 2);
         slots[i].destTrack = std::clamp(slots[i].destTrack, 0, 7);
-        slots[i].destParam = std::clamp(slots[i].destParam, 0, (int)DEST_PAN_MIX);
+        slots[i].destParam = std::clamp(slots[i].destParam, 0, (int)DEST_VERB_MIX);
         slots[i].depth = std::clamp(slots[i].depth, -99, 99);
     }
 }
@@ -204,6 +248,9 @@ static bool ValidateTrackFields(Track& trk) {
     Clamp01_99(trk.grainDensity);
     Clamp01_99(trk.grainPosition);
     Clamp01_99(trk.grainScatter);
+    trk.grainDirection = std::clamp(trk.grainDirection, 0, 2);
+    Clamp01_99(trk.grainPitchScatter);
+    Clamp01_99(trk.grainSpray);
     Clamp01_99(trk.tapeMemory);
     Clamp01_99(trk.tapeSpread);
     Clamp01_99(trk.tapeSpeed);
@@ -215,6 +262,22 @@ static bool ValidateTrackFields(Track& trk) {
     Clamp01_99(trk.tapeSmearRate);
     Clamp01_99(trk.tapeSmearSize);
     Clamp01_99(trk.tapeMix);
+    trk.trackFxType = std::clamp(trk.trackFxType, (int)TRACK_FX_NONE, (int)TRACK_FX_REVERB);
+    Clamp01_99(trk.fxCombTune);
+    Clamp01_99(trk.fxCombFeedback);
+    Clamp01_99(trk.fxCombDamp);
+    Clamp01_99(trk.fxCombDrive);
+    Clamp01_99(trk.fxCombMix);
+    Clamp01_99(trk.fxFormVowel);
+    Clamp01_99(trk.fxFormShift);
+    Clamp01_99(trk.fxFormReso);
+    Clamp01_99(trk.fxFormDrive);
+    Clamp01_99(trk.fxFormMix);
+    Clamp01_99(trk.fxVerbSize);
+    Clamp01_99(trk.fxVerbDecay);
+    Clamp01_99(trk.fxVerbDamp);
+    Clamp01_99(trk.fxVerbDiffuse);
+    Clamp01_99(trk.fxVerbMix);
 
     ClampModSlots(trk.lfo1Slots);
     ClampModSlots(trk.lfo2Slots);
@@ -233,7 +296,7 @@ static void ResetTrackRuntime(Track& trk) {
     trk.lfo2LastVal = 0.0f;
 }
 
-static bool ReadStepFromFile(std::ifstream& file, Step& step, int /*ver*/) {
+static bool ReadStepFromFile(std::ifstream& file, Step& step, int ver) {
     std::string tempNote;
     if (!(file >> tempNote)) return false;
     step.note = (tempNote == "-" || tempNote.empty())
@@ -290,7 +353,25 @@ static bool ReadStepFromFile(std::ifstream& file, Step& step, int /*ver*/) {
     step.retrigger = std::clamp(step.retrigger, 0, 16);
     step.microtiming = std::clamp(step.microtiming, -6, 6);
 
-    if (!ReadStepParams(file, step.params)) return false;
+    if (!ReadStepParams(file, step.params, ver)) return false;
+    step.params.grainDirection = std::clamp(step.params.grainDirection, -1, 2);
+    step.params.grainPitchScatter = std::clamp(step.params.grainPitchScatter, -1, 99);
+    step.params.grainSpray = std::clamp(step.params.grainSpray, -1, 99);
+    step.params.fxCombTune = std::clamp(step.params.fxCombTune, -1, 99);
+    step.params.fxCombFeedback = std::clamp(step.params.fxCombFeedback, -1, 99);
+    step.params.fxCombDamp = std::clamp(step.params.fxCombDamp, -1, 99);
+    step.params.fxCombDrive = std::clamp(step.params.fxCombDrive, -1, 99);
+    step.params.fxCombMix = std::clamp(step.params.fxCombMix, -1, 99);
+    step.params.fxFormVowel = std::clamp(step.params.fxFormVowel, -1, 99);
+    step.params.fxFormShift = std::clamp(step.params.fxFormShift, -1, 99);
+    step.params.fxFormReso = std::clamp(step.params.fxFormReso, -1, 99);
+    step.params.fxFormDrive = std::clamp(step.params.fxFormDrive, -1, 99);
+    step.params.fxFormMix = std::clamp(step.params.fxFormMix, -1, 99);
+    step.params.fxVerbSize = std::clamp(step.params.fxVerbSize, -1, 99);
+    step.params.fxVerbDecay = std::clamp(step.params.fxVerbDecay, -1, 99);
+    step.params.fxVerbDamp = std::clamp(step.params.fxVerbDamp, -1, 99);
+    step.params.fxVerbDiffuse = std::clamp(step.params.fxVerbDiffuse, -1, 99);
+    step.params.fxVerbMix = std::clamp(step.params.fxVerbMix, -1, 99);
     if (step.params.sampleSlot != -1) {
         if (step.params.sampleSlot < 0 || step.params.sampleSlot > 15) return false;
     }
@@ -304,6 +385,7 @@ static bool ReadTrackBlock(std::ifstream& file, Track& trk, int ver, int trackId
     trk.engineType = SanitizeEngineType(engineVal, trackIdx);
 
     if (!(file >> trk.algorithm)) return false;
+    trk.algorithm = SanitizeAlgorithm(trk.engineType, trk.algorithm);
     if (!(file >> trk.morph >> trk.coarse >> trk.fine >> trk.volume)) return false;
     if (!(file >> trk.attack >> trk.decay >> trk.sustain >> trk.release)) return false;
     if (!(file >> trk.morph2 >> trk.coarse2 >> trk.fine2 >> trk.volume2)) return false;
@@ -367,6 +449,30 @@ static bool ReadTrackBlock(std::ifstream& file, Track& trk, int ver, int trackId
         }
     }
 
+    if (ver >= 6) {
+        if (!(file >> trk.grainDirection >> trk.grainPitchScatter >> trk.grainSpray)) return false;
+    } else {
+        trk.grainDirection = 0;
+        trk.grainPitchScatter = 0;
+        trk.grainSpray = 0;
+    }
+    if (ver >= 7) {
+        if (!(file >> trk.trackFxType >> trk.fxCombTune >> trk.fxCombFeedback
+                  >> trk.fxCombDamp >> trk.fxCombDrive >> trk.fxCombMix)) return false;
+    } else {
+        trk.trackFxType = TRACK_FX_TAPE;
+    }
+    if (ver >= 8) {
+        if (!(file >> trk.fxFormVowel >> trk.fxFormShift >> trk.fxFormReso
+                  >> trk.fxFormDrive >> trk.fxFormMix >> trk.fxVerbSize
+                  >> trk.fxVerbDecay >> trk.fxVerbDamp >> trk.fxVerbDiffuse
+                  >> trk.fxVerbMix)) return false;
+    }
+    if (ver >= 9 && !(file >> trk.pitchSweepDepth >> trk.pitchSweepTime
+                           >> trk.bitRed >> trk.glideTime)) return false;
+    Clamp01_99(trk.pitchSweepDepth); Clamp01_99(trk.pitchSweepTime);
+    Clamp01_99(trk.bitRed); Clamp01_99(trk.glideTime);
+
     if (!ValidateTrackFields(trk)) return false;
     // Names are UI chrome, not in the .pat/.prj format. A staged Track defaults
     // to empty name and would wipe TRK1–TRK8 labels on commit.
@@ -425,6 +531,10 @@ bool showDiagnostics = false;
 // Global State Definitions
 Track tracks[8];
 TapeBufferFX g_trackTapeFX[8];
+void SelectTrackFx(int trackIdx, int fxType) {
+    if (trackIdx < 0 || trackIdx >= 8) return;
+    tracks[trackIdx].trackFxType = std::clamp(fxType, (int)TRACK_FX_NONE, (int)TRACK_FX_REVERB);
+}
 int synthMode = 0;
 
 // Instantiate global sequencer clocks and master effects states
@@ -462,6 +572,8 @@ bool lfoPopupOpen = false;
 int lfoPopupLfoIdx = 0;
 int lfoPopupSlot = 0;
 int lfoPopupField = 0;
+bool enginePopupOpen = false;
+int enginePopupCursor = 0;
 int fileBrowserCursor = 0;
 int saveSlotCursor = 0;
 std::string g_typingBuffer = "";
@@ -688,6 +800,22 @@ void InitializeTracks() {
         tracks[t].tapeSmearRate = 0;
         tracks[t].tapeSmearSize = 40;
         tracks[t].tapeMix = 0;
+        tracks[t].trackFxType = TRACK_FX_NONE;
+        tracks[t].fxCombTune = 50;
+        tracks[t].fxCombFeedback = 50;
+        tracks[t].fxCombDamp = 45;
+        tracks[t].fxCombDrive = 0;
+        tracks[t].fxCombMix = 50;
+        tracks[t].fxFormVowel = 0;
+        tracks[t].fxFormShift = 50;
+        tracks[t].fxFormReso = 55;
+        tracks[t].fxFormDrive = 0;
+        tracks[t].fxFormMix = 50;
+        tracks[t].fxVerbSize = 55;
+        tracks[t].fxVerbDecay = 60;
+        tracks[t].fxVerbDamp = 45;
+        tracks[t].fxVerbDiffuse = 75;
+        tracks[t].fxVerbMix = 35;
         g_trackTapeFX[t].reset();
         tracks[t].polyMode = 1;
         tracks[t].swing = 0;
@@ -700,6 +828,9 @@ void InitializeTracks() {
         tracks[t].grainDensity = 50;
         tracks[t].grainPosition = 12;
         tracks[t].grainScatter = 10;
+        tracks[t].grainDirection = 0;
+        tracks[t].grainPitchScatter = 0;
+        tracks[t].grainSpray = 0;
 
         tracks[t].filterCutoff = 80;
         tracks[t].filterResonance = 20;
@@ -1047,6 +1178,22 @@ void ResetTrackToDefault(int t) {
         tracks[t].tapeSmearRate = 0;
         tracks[t].tapeSmearSize = 40;
         tracks[t].tapeMix = 0;
+        tracks[t].trackFxType = TRACK_FX_NONE;
+        tracks[t].fxCombTune = 50;
+        tracks[t].fxCombFeedback = 50;
+        tracks[t].fxCombDamp = 45;
+        tracks[t].fxCombDrive = 0;
+        tracks[t].fxCombMix = 50;
+        tracks[t].fxFormVowel = 0;
+        tracks[t].fxFormShift = 50;
+        tracks[t].fxFormReso = 55;
+        tracks[t].fxFormDrive = 0;
+        tracks[t].fxFormMix = 50;
+        tracks[t].fxVerbSize = 55;
+        tracks[t].fxVerbDecay = 60;
+        tracks[t].fxVerbDamp = 45;
+        tracks[t].fxVerbDiffuse = 75;
+        tracks[t].fxVerbMix = 35;
         g_trackTapeFX[t].reset();
     tracks[t].polyMode = 1;
     tracks[t].swing = 0;
@@ -1057,6 +1204,9 @@ void ResetTrackToDefault(int t) {
     tracks[t].grainDensity = 50;
     tracks[t].grainPosition = 12;
     tracks[t].grainScatter = 10;
+    tracks[t].grainDirection = 0;
+    tracks[t].grainPitchScatter = 0;
+    tracks[t].grainSpray = 0;
 
     tracks[t].filterCutoff = 80;
     tracks[t].filterResonance = 20;
@@ -1137,8 +1287,8 @@ std::string GetSlotName(const std::string& directory, int slotNum, const std::st
 
 enum class SlotSaveVerify {
     NonEmpty,   // .snd — no magic header
-    PatternV5,  // SOUNDBOY_PAT 5
-    ProjectV5   // SOUNDBOY_PRJ 5
+    PatternV9,  // SOUNDBOY_PAT 9
+    ProjectV9   // SOUNDBOY_PRJ 9
 };
 
 static void RemovePathQuiet(const std::filesystem::path& path) {
@@ -1184,15 +1334,15 @@ static bool VerifySlotSaveFile(const std::string& path, SlotSaveVerify kind) {
     std::string magic;
     int ver = 0;
     if (!(check >> magic >> ver)) return false;
-    if (kind == SlotSaveVerify::PatternV5)
-        return magic == "SOUNDBOY_PAT" && ver == 5;
-    if (kind == SlotSaveVerify::ProjectV5)
-        return magic == "SOUNDBOY_PRJ" && ver == 5;
+    if (kind == SlotSaveVerify::PatternV9)
+        return magic == "SOUNDBOY_PAT" && ver == 9;
+    if (kind == SlotSaveVerify::ProjectV9)
+        return magic == "SOUNDBOY_PRJ" && ver == 9;
     return false;
 }
 
 // After writing finalPath+".tmp": flush/good checked by caller, then verify + rename.
-// On failure removes tmp and leaves any existing finalPath untouched.
+// Failed verification removes the temp; failed rename preserves both files.
 static bool CommitTmpSlotSave(const std::string& finalPath, SlotSaveVerify kind) {
     const std::string tmpPath = finalPath + ".tmp";
     if (!VerifySlotSaveFile(tmpPath, kind)) {
@@ -1201,18 +1351,10 @@ static bool CommitTmpSlotSave(const std::string& finalPath, SlotSaveVerify kind)
     }
 
     std::error_code ec;
-    if (std::filesystem::exists(finalPath)) {
-        std::filesystem::remove(finalPath, ec);
-        if (ec) {
-            RemovePathQuiet(tmpPath);
-            return false;
-        }
-    }
+    // On macOS and Linux rename replaces the destination atomically. Never
+    // unlink the old save first; on failure keep the verified temporary file.
     std::filesystem::rename(tmpPath, finalPath, ec);
-    if (ec) {
-        RemovePathQuiet(tmpPath);
-        return false;
-    }
+    if (ec) return false;
     return true;
 }
 
@@ -1266,6 +1408,12 @@ bool SaveSoundPreset(int trackIdx, int slot, const std::string& filename) {
         // Save referenced Sample Slot and Name for automatic recall
         file << trk.sampleSlot << "\n";
         file << (g_samplePool[trk.sampleSlot].name.empty() ? "Empty" : g_samplePool[trk.sampleSlot].name) << "\n";
+        // Optional EOF extension for unversioned .snd presets.
+        file << trk.grainDirection << "\n" << trk.grainPitchScatter << "\n" << trk.grainSpray << "\n";
+        file << trk.trackFxType << "\n" << trk.fxCombTune << "\n" << trk.fxCombFeedback << "\n"
+             << trk.fxCombDamp << "\n" << trk.fxCombDrive << "\n" << trk.fxCombMix << "\n";
+        WriteV8TrackFxTail(file, trk);
+        WriteV9TrackSoundTail(file, trk);
 
         file.flush();
         if (!file.good()) {
@@ -1281,75 +1429,89 @@ bool SaveSoundPreset(int trackIdx, int slot, const std::string& filename) {
 }
 
 bool LoadSoundPreset(int trackIdx, const std::string& filename) {
-    std::string path = "presets/" + filename + ".snd";
-    std::ifstream file(path);
+    if (trackIdx < 0 || trackIdx >= 8) return false;
+    std::ifstream file("presets/" + filename + ".snd");
     if (!file.is_open()) return false;
-
     SeqAudioLoadGuard audioGuard;
 
-    Track& trk = tracks[trackIdx];
-    int engineTypeVal = 0;
-    file >> engineTypeVal; trk.engineType = SanitizeEngineType(engineTypeVal, trackIdx);
-    file >> trk.algorithm;
-    file >> trk.morph >> trk.coarse >> trk.fine >> trk.volume;
-    file >> trk.attack >> trk.decay >> trk.sustain >> trk.release;
-    file >> trk.morph2 >> trk.coarse2 >> trk.fine2 >> trk.volume2;
-    file >> trk.attack2 >> trk.decay2 >> trk.sustain2 >> trk.release2;
-    file >> trk.fmFeedback >> trk.noiseVolume;
-    file >> trk.noiseAttack >> trk.noiseHold >> trk.noiseDecay;
-    file >> trk.filterCutoff >> trk.filterResonance >> trk.filterType >> trk.filterEnvDepth;
-    file >> trk.filterAttack >> trk.filterDecay >> trk.filterSustain >> trk.filterRelease;
-    file >> trk.lfo1Wave >> trk.lfo1Speed >> trk.lfo1Depth >> trk.lfo1Trigger >> trk.lfo1Sync >> trk.lfo1Dest;
-    for (int i = 0; i < 3; ++i) {
-        file >> trk.lfo1Slots[i].destType
-             >> trk.lfo1Slots[i].destTrack
-             >> trk.lfo1Slots[i].destParam
-             >> trk.lfo1Slots[i].depth;
+    // Parse to a snapshot, so a malformed file or unavailable sample never
+    // changes the live track. Older headerless presets can end at historical
+    // optional-field boundaries; each present extension must be complete.
+    Track staged = tracks[trackIdx];
+    Track& trk = staged;
+    int engineTypeVal;
+    if (!(file >> engineTypeVal)) return false;
+    trk.engineType = SanitizeEngineType(engineTypeVal, trackIdx);
+    if (!(file >> trk.algorithm)) return false;
+    trk.algorithm = SanitizeAlgorithm(trk.engineType, trk.algorithm);
+    if (!(file >> trk.morph >> trk.coarse >> trk.fine >> trk.volume
+               >> trk.attack >> trk.decay >> trk.sustain >> trk.release
+               >> trk.morph2 >> trk.coarse2 >> trk.fine2 >> trk.volume2
+               >> trk.attack2 >> trk.decay2 >> trk.sustain2 >> trk.release2
+               >> trk.fmFeedback >> trk.noiseVolume
+               >> trk.noiseAttack >> trk.noiseHold >> trk.noiseDecay
+               >> trk.filterCutoff >> trk.filterResonance >> trk.filterType >> trk.filterEnvDepth
+               >> trk.filterAttack >> trk.filterDecay >> trk.filterSustain >> trk.filterRelease
+               >> trk.lfo1Wave >> trk.lfo1Speed >> trk.lfo1Depth >> trk.lfo1Trigger >> trk.lfo1Sync >> trk.lfo1Dest)) return false;
+    for (int i = 0; i < 3; ++i)
+        if (!(file >> trk.lfo1Slots[i].destType >> trk.lfo1Slots[i].destTrack
+                   >> trk.lfo1Slots[i].destParam >> trk.lfo1Slots[i].depth)) return false;
+    if (!(file >> trk.lfo2Wave >> trk.lfo2Speed >> trk.lfo2Depth >> trk.lfo2Trigger >> trk.lfo2Sync >> trk.lfo2Dest)) return false;
+    for (int i = 0; i < 3; ++i)
+        if (!(file >> trk.lfo2Slots[i].destType >> trk.lfo2Slots[i].destTrack
+                   >> trk.lfo2Slots[i].destParam >> trk.lfo2Slots[i].depth)) return false;
+    if (!(file >> trk.reverbSend >> trk.delaySend >> trk.saturationSend >> trk.autoPanSend
+               >> trk.sampleStart >> trk.sampleLength >> trk.sampleLoop >> trk.sampleTune
+               >> trk.loopStart >> trk.loopEnd >> trk.sliceDivisions
+               >> trk.grainSize >> trk.grainDensity >> trk.grainPosition >> trk.grainScatter)) return false;
+
+    auto hasMore = [&]() {
+        if (file.eof()) return false;
+        file >> std::ws;
+        return !file.eof();
+    };
+    trk.masterVolume = 99;
+    trk.tapeMemory=50; trk.tapeHeads=1; trk.tapeSpread=0; trk.tapeSpeed=74;
+    trk.tapeTether=99; trk.tapeDrift=10; trk.tapeDriftRate=20; trk.tapeFeedback=30;
+    trk.tapeFbSpread=10; trk.tapeFbSource=0; trk.tapeFreeze=0; trk.tapeSmearRate=0;
+    trk.tapeSmearSize=40; trk.tapeMix=0; trk.polyMode=1; trk.sampleSlot=0;
+    trk.grainDirection=0; trk.grainPitchScatter=0; trk.grainSpray=0;
+    trk.trackFxType=TRACK_FX_TAPE; trk.fxCombTune=50; trk.fxCombFeedback=50;
+    trk.fxCombDamp=45; trk.fxCombDrive=0; trk.fxCombMix=50;
+    trk.fxFormVowel=0; trk.fxFormShift=50; trk.fxFormReso=55; trk.fxFormDrive=0; trk.fxFormMix=50;
+    trk.fxVerbSize=55; trk.fxVerbDecay=60; trk.fxVerbDamp=45; trk.fxVerbDiffuse=75; trk.fxVerbMix=35;
+    std::string sampleName = "Empty";
+
+    if (hasMore() && !(file >> trk.masterVolume)) return false;
+    if (hasMore() && !(file >> trk.tapeMemory >> trk.tapeHeads >> trk.tapeSpread >> trk.tapeSpeed
+                            >> trk.tapeTether >> trk.tapeDrift >> trk.tapeDriftRate >> trk.tapeFeedback
+                            >> trk.tapeFbSpread >> trk.tapeFbSource >> trk.tapeFreeze >> trk.tapeSmearRate
+                            >> trk.tapeSmearSize >> trk.tapeMix)) return false;
+    if (hasMore() && !(file >> trk.polyMode)) return false;
+    if (hasMore()) {
+        if (!(file >> trk.sampleSlot) || trk.sampleSlot < 0 || trk.sampleSlot >= 16) return false;
+        if (!ReadNameLine(file, sampleName) || sampleName.empty()) return false;
     }
-    file >> trk.lfo2Wave >> trk.lfo2Speed >> trk.lfo2Depth >> trk.lfo2Trigger >> trk.lfo2Sync >> trk.lfo2Dest;
-    for (int i = 0; i < 3; ++i) {
-        file >> trk.lfo2Slots[i].destType
-             >> trk.lfo2Slots[i].destTrack
-             >> trk.lfo2Slots[i].destParam
-             >> trk.lfo2Slots[i].depth;
-    }
-    file >> trk.reverbSend >> trk.delaySend >> trk.saturationSend >> trk.autoPanSend;
-    file >> trk.sampleStart >> trk.sampleLength >> trk.sampleLoop >> trk.sampleTune;
-    file >> trk.loopStart >> trk.loopEnd >> trk.sliceDivisions;
-    file >> trk.grainSize >> trk.grainDensity >> trk.grainPosition >> trk.grainScatter;
-    // Safely load the Master Volume with fallback
-                SafeRead(file, trk.masterVolume, 99);
+    if (hasMore() && !(file >> trk.grainDirection >> trk.grainPitchScatter >> trk.grainSpray)) return false;
+    if (hasMore() && !(file >> trk.trackFxType >> trk.fxCombTune >> trk.fxCombFeedback
+                            >> trk.fxCombDamp >> trk.fxCombDrive >> trk.fxCombMix)) return false;
+    if (hasMore() && !(file >> trk.fxFormVowel >> trk.fxFormShift >> trk.fxFormReso
+                            >> trk.fxFormDrive >> trk.fxFormMix >> trk.fxVerbSize
+                            >> trk.fxVerbDecay >> trk.fxVerbDamp >> trk.fxVerbDiffuse >> trk.fxVerbMix)) return false;
+    // Old sound presets historically left these four fields unchanged.
+    if (hasMore() && !(file >> trk.pitchSweepDepth >> trk.pitchSweepTime >> trk.bitRed >> trk.glideTime)) return false;
+    if (hasMore()) return false;
+    if (!ValidateTrackFields(trk)) return false;
+    Clamp01_99(trk.pitchSweepDepth); Clamp01_99(trk.pitchSweepTime);
+    Clamp01_99(trk.bitRed); Clamp01_99(trk.glideTime);
 
-                // Safely load all Tape Buffer parameters with safe defaults
-                SafeRead(file, trk.tapeMemory, 50);
-                SafeRead(file, trk.tapeHeads, 1);
-                SafeRead(file, trk.tapeSpread, 0);
-                SafeRead(file, trk.tapeSpeed, 74);
-                SafeRead(file, trk.tapeTether, 99);
-                SafeRead(file, trk.tapeDrift, 10);
-                SafeRead(file, trk.tapeDriftRate, 20);
-                SafeRead(file, trk.tapeFeedback, 30);
-                SafeRead(file, trk.tapeFbSpread, 10);
-                SafeRead(file, trk.tapeFbSource, 0);
-                SafeRead(file, trk.tapeFreeze, 0);
-                SafeRead(file, trk.tapeSmearRate, 0);
-                SafeRead(file, trk.tapeSmearSize, 40);
-                SafeRead(file, trk.tapeMix, 0);
-
-                // Safely load Poly Mode
-                SafeRead(file, trk.polyMode, 1);
-
-                // Safely load referenced Sample Slot and Name
-                SafeRead(file, trk.sampleSlot, 0);
-                std::string sampleName;
-                SafeRead(file, sampleName, std::string("Empty"));
-    
     if (trk.engineType == ENGINE_SAMPLER && sampleName != "Empty" && !sampleName.empty()) {
-        if (g_samplePool[trk.sampleSlot].name != sampleName) {
-            LoadSampleToPool(trk.sampleSlot, sampleName, false);
+        const auto& sample = g_samplePool[trk.sampleSlot];
+        if (sample.name != sampleName || sample.pcmData.empty()) {
+            if (!LoadSampleToPool(trk.sampleSlot, sampleName, false)) return false;
         }
     }
-
+    tracks[trackIdx] = staged;
     return true;
 }
 
@@ -1367,7 +1529,7 @@ bool SavePattern(int patternIdx, int slot, const std::string& filename) {
         std::ofstream file(tmpPath);
         if (!file.is_open()) return false;
 
-        file << "SOUNDBOY_PAT 5\n";
+        file << "SOUNDBOY_PAT 9\n";
 
         for (int t = 0; t < 8; ++t) {
             const Track& trk = pat.tracks[t];
@@ -1437,6 +1599,11 @@ bool SavePattern(int patternIdx, int slot, const std::string& filename) {
             // Save track-default Sample Slot and Name
             file << trk.sampleSlot << "\n";
             file << (g_samplePool[trk.sampleSlot].name.empty() ? "Empty" : g_samplePool[trk.sampleSlot].name) << "\n";
+            file << trk.grainDirection << "\n" << trk.grainPitchScatter << "\n" << trk.grainSpray << "\n";
+            file << trk.trackFxType << "\n" << trk.fxCombTune << "\n" << trk.fxCombFeedback << "\n"
+                 << trk.fxCombDamp << "\n" << trk.fxCombDrive << "\n" << trk.fxCombMix << "\n";
+            WriteV8TrackFxTail(file, trk);
+        WriteV9TrackSoundTail(file, trk);
         }
 
         file.flush();
@@ -1447,7 +1614,7 @@ bool SavePattern(int patternIdx, int slot, const std::string& filename) {
         }
     }
 
-    if (!CommitTmpSlotSave(path, SlotSaveVerify::PatternV5)) return false;
+    if (!CommitTmpSlotSave(path, SlotSaveVerify::PatternV9)) return false;
     ClearOtherSlotFiles("patterns", slot, ".pat", path);
     patterns[patternIdx] = pat;
     return true;
@@ -1465,7 +1632,7 @@ bool LoadPattern(int patternIdx, const std::string& filename) {
 
     std::string magic;
     int ver = 0;
-    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PAT" || ver < 2 || ver > 5) {
+    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PAT" || ver < 2 || ver > 9) {
         menuFeedback = "BAD FILE";
         return false;
     }
@@ -1504,6 +1671,7 @@ bool LoadPattern(int patternIdx, const std::string& filename) {
 
     // Commit — live state untouched until here.
     for (auto& entry : stagedLoads) {
+        InvalidateSamplerVoicesUsingBuffer(g_samplePool[entry.slot].pcmData.data());
         if (entry.missing) {
             g_samplePool[entry.slot].name = "Empty";
             g_samplePool[entry.slot].pcmData.clear();
@@ -1544,7 +1712,7 @@ bool SaveProject(int slot, const std::string& filename) {
         std::ofstream file(tmpPath);
         if (!file.is_open()) return false;
 
-        file << "SOUNDBOY_PRJ 5\n";
+        file << "SOUNDBOY_PRJ 9\n";
 
         // Write the filenames of all 16 Sample Pool slots at the top of the project
         for (int i = 0; i < 16; ++i) {
@@ -1635,6 +1803,11 @@ bool SaveProject(int slot, const std::string& filename) {
                 // Save track-default Sample Slot and Name
                 file << trk.sampleSlot << "\n";
                 file << (g_samplePool[trk.sampleSlot].name.empty() ? "Empty" : g_samplePool[trk.sampleSlot].name) << "\n";
+                file << trk.grainDirection << "\n" << trk.grainPitchScatter << "\n" << trk.grainSpray << "\n";
+                file << trk.trackFxType << "\n" << trk.fxCombTune << "\n" << trk.fxCombFeedback << "\n"
+                     << trk.fxCombDamp << "\n" << trk.fxCombDrive << "\n" << trk.fxCombMix << "\n";
+                WriteV8TrackFxTail(file, trk);
+        WriteV9TrackSoundTail(file, trk);
             }
         }
 
@@ -1646,7 +1819,7 @@ bool SaveProject(int slot, const std::string& filename) {
         }
     }
 
-    if (!CommitTmpSlotSave(path, SlotSaveVerify::ProjectV5)) return false;
+    if (!CommitTmpSlotSave(path, SlotSaveVerify::ProjectV9)) return false;
     ClearOtherSlotFiles("projects", slot, ".prj", path);
     patterns[activePattern] = activeSnap;
     return true;
@@ -1662,7 +1835,7 @@ bool LoadProject(const std::string& filename) {
 
     std::string magic;
     int ver = 0;
-    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PRJ" || ver < 2 || ver > 5) {
+    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PRJ" || ver < 2 || ver > 9) {
         menuFeedback = "BAD FILE";
         return false;
     }
@@ -1795,6 +1968,7 @@ bool LoadProject(const std::string& filename) {
 
     // Commit once — live state untouched until here.
     for (int i = 0; i < 16; ++i) {
+        InvalidateSamplerVoicesUsingBuffer(g_samplePool[i].pcmData.data());
         g_samplePool[i] = std::move(stagedPool[i]);
     }
 

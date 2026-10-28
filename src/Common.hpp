@@ -80,13 +80,32 @@ enum EngineType {
 
 enum SynthAlgo {
     ALGO_PARALLEL,
-    ALGO_CARRIER_MOD
+    ALGO_CARRIER_MOD,
+    ALGO_PERC,
+    ALGO_COMB,
+    ALGO_RUNG,
+    ALGO_PRISM,
+    ALGO_LATEX
 };
 
 enum SamplerAlgo {
     ALGO_SAMPLE,
     ALGO_GRANULAR
 };
+
+// Shift+E picker. USB stays a Shift+T bonus on track 8 and is not in this list.
+enum LogicalEngine {
+    LENG_DUAL_OSC = 0,
+    LENG_FM,
+    LENG_SAMPLE,
+    LENG_GRAIN,
+    LENG_PERC,
+    LENG_COMB,
+    LENG_RUNG,
+    LENG_PRISM,
+    LENG_LATEX
+};
+constexpr int LOGICAL_ENGINE_COUNT = 9;
 // --- STATE-VARIABLE FILTER (Andrew Simper / Cytomic SVF via Trapezoidal Integration) ---
 static inline float ApplySoftClip(float x) {
     if (x > 1.0f)  x = 1.0f;
@@ -221,7 +240,34 @@ enum ModDestination {
     DEST_REV_MIX,
     DEST_DEL_MIX,
     DEST_SAT_MIX,
-    DEST_PAN_MIX
+    DEST_PAN_MIX,
+    DEST_COMB_TUNE,
+    DEST_COMB_FDBK,
+    DEST_COMB_DAMP,
+    DEST_COMB_DRIVE,
+    DEST_COMB_MIX,
+    // Generic IDs, interpreted and labeled per sound engine. Appended to keep
+    // every previously saved destination number stable.
+    DEST_ENGINE_SHAPE,
+    DEST_ENGINE_MOTION,
+    DEST_FORM_VOWEL,
+    DEST_FORM_SHIFT,
+    DEST_FORM_RESO,
+    DEST_FORM_DRIVE,
+    DEST_FORM_MIX,
+    DEST_VERB_SIZE,
+    DEST_VERB_DECAY,
+    DEST_VERB_DAMP,
+    DEST_VERB_DIFFUSE,
+    DEST_VERB_MIX
+};
+
+enum TrackFxType {
+    TRACK_FX_NONE = 0,
+    TRACK_FX_TAPE = 1,
+    TRACK_FX_COMB = 2,
+    TRACK_FX_FORMANT = 3,
+    TRACK_FX_REVERB = 4
 };
 
 struct ModSlot {
@@ -289,6 +335,9 @@ struct StepParams {
     int grainDensity = -1;
     int grainPosition = -1;
     int grainScatter = -1;
+    int grainDirection = -1;    // -1 inherits track; 0=FWD, 1=REV, 2=RND
+    int grainPitchScatter = -1; // -1 inherits track; 0..99
+    int grainSpray = -1;        // -1 inherits track; 0..99
     int algorithm = -1; // Synth Parallel/FM or Sampler Sample/Granular (not filterType)
 
     // Filter & LFO Parameters (Page 4)
@@ -337,6 +386,21 @@ struct StepParams {
     int tapeSmearRate = -1;
     int tapeSmearSize = -1;
     int tapeMix = -1;
+    int fxCombTune = -1;
+    int fxCombFeedback = -1;
+    int fxCombDamp = -1;
+    int fxCombDrive = -1;
+    int fxCombMix = -1;
+    int fxFormVowel = -1;
+    int fxFormShift = -1;
+    int fxFormReso = -1;
+    int fxFormDrive = -1;
+    int fxFormMix = -1;
+    int fxVerbSize = -1;
+    int fxVerbDecay = -1;
+    int fxVerbDamp = -1;
+    int fxVerbDiffuse = -1;
+    int fxVerbMix = -1;
 
     void reset() {
         polyMode = -1;
@@ -344,7 +408,7 @@ struct StepParams {
         morph2 = -1; coarse2 = -1; fine2 = -1; volume2 = -1; attack2 = -1; decay2 = -1; sustain2 = -1; release2 = -1;
         fmFeedback = -1; noiseVolume = -1; noiseAttack = -1; noiseHold = -1; noiseDecay = -1;
         pitchSweepDepth = -1; pitchSweepTime = -1; bitRed = -1;
-        sampleSlot = -1; sampleStart = -1; sampleLength = -1; sampleLoop = -1; sampleTune = -1; loopStart = -1; loopEnd = -1; sliceDivisions = -1; grainSize = -1; grainDensity = -1; grainPosition = -1; grainScatter = -1;
+        sampleSlot = -1; sampleStart = -1; sampleLength = -1; sampleLoop = -1; sampleTune = -1; loopStart = -1; loopEnd = -1; sliceDivisions = -1; grainSize = -1; grainDensity = -1; grainPosition = -1; grainScatter = -1; grainDirection = -1; grainPitchScatter = -1; grainSpray = -1;
         algorithm = -1;
         filterCutoff = -1; filterResonance = -1; filterType = -1; filterEnvDepth = -1;
         filterAttack = -1; filterDecay = -1; filterSustain = -1; filterRelease = -1;
@@ -354,6 +418,9 @@ struct StepParams {
         tapeMemory = -1; tapeHeads = -1; tapeSpread = -1; tapeSpeed = -1; tapeTether = -1;
         tapeDrift = -1; tapeDriftRate = -1; tapeFeedback = -1; tapeFbSpread = -1; tapeFbSource = -1;
         tapeFreeze = -1; tapeSmearRate = -1; tapeSmearSize = -1; tapeMix = -1;
+        fxCombTune = -1; fxCombFeedback = -1; fxCombDamp = -1; fxCombDrive = -1; fxCombMix = -1;
+        fxFormVowel = -1; fxFormShift = -1; fxFormReso = -1; fxFormDrive = -1; fxFormMix = -1;
+        fxVerbSize = -1; fxVerbDecay = -1; fxVerbDamp = -1; fxVerbDiffuse = -1; fxVerbMix = -1;
     }
 };
 
@@ -447,6 +514,9 @@ struct Track {
     int grainDensity = 40;     // DENS (0..99)
     int grainPosition = 0;     // POS (0..99)
     int grainScatter = 10;     // SCAT (0..99)
+    int grainDirection = 0;    // 0=FWD, 1=REV, 2=RND
+    int grainPitchScatter = 0; // 0..99, pitch spread around nominal tune
+    int grainSpray = 0;        // 0..99, spatial start-position spray
 
     // --- NEW FILTER & FX SEND PARAMETERS (Page 4) ---
     int filterCutoff = 80;     // CUT (0..99)
@@ -505,6 +575,23 @@ struct Track {
         int tapeSmearSize = 40;
         int tapeMix = 0;          // Bypassed (mix at 0) on startup
 
+        int trackFxType = TRACK_FX_NONE;
+        int fxCombTune = 50;
+        int fxCombFeedback = 50;
+        int fxCombDamp = 45;
+        int fxCombDrive = 0;
+        int fxCombMix = 50;
+        int fxFormVowel = 0;
+        int fxFormShift = 50;
+        int fxFormReso = 55;
+        int fxFormDrive = 0;
+        int fxFormMix = 50;
+        int fxVerbSize = 55;
+        int fxVerbDecay = 60;
+        int fxVerbDamp = 45;
+        int fxVerbDiffuse = 75;
+        int fxVerbMix = 35;
+
         // The tape DSP state itself lives in g_trackTapeFX, not here. It is a
         // live delay line, not pattern data, and it carries a 96000-float
         // buffer: holding it inside Track meant every pattern slot stored its
@@ -526,6 +613,155 @@ inline EngineType SanitizeEngineType(int engineVal, int trackIdx) {
     if (engineVal == (int)ENGINE_SAMPLER)
         return ENGINE_SAMPLER;
     return ENGINE_SYNTH;
+}
+
+// Algorithm ints are family-specific. Sampler still uses 0/1; synth 0..6.
+inline int SanitizeAlgorithm(EngineType et, int algo) {
+    if (et == ENGINE_SAMPLER)
+        return (algo == (int)ALGO_GRANULAR) ? (int)ALGO_GRANULAR : (int)ALGO_SAMPLE;
+    if (et == ENGINE_USB)
+        return (int)ALGO_PARALLEL;
+    if (algo == (int)ALGO_CARRIER_MOD || algo == (int)ALGO_PERC || algo == (int)ALGO_COMB || algo == (int)ALGO_RUNG || algo == (int)ALGO_PRISM || algo == (int)ALGO_LATEX)
+        return algo;
+    return (int)ALGO_PARALLEL;
+}
+
+inline void SanitizeTrackEngine(Track& trk, int trackIdx) {
+    trk.engineType = SanitizeEngineType((int)trk.engineType, trackIdx);
+    trk.algorithm = SanitizeAlgorithm(trk.engineType, trk.algorithm);
+}
+
+inline bool TrackIsPerc(const Track& trk) {
+    return trk.engineType == ENGINE_SYNTH && trk.algorithm == ALGO_PERC;
+}
+
+inline bool TrackIsComb(const Track& trk) {
+    return trk.engineType == ENGINE_SYNTH && trk.algorithm == ALGO_COMB;
+}
+
+inline bool TrackIsRung(const Track& trk) {
+    return trk.engineType == ENGINE_SYNTH && trk.algorithm == ALGO_RUNG;
+}
+
+inline bool TrackIsPrism(const Track& trk) {
+    return trk.engineType == ENGINE_SYNTH && trk.algorithm == ALGO_PRISM;
+}
+
+inline bool TrackIsLatex(const Track& trk) {
+    return trk.engineType == ENGINE_SYNTH && trk.algorithm == ALGO_LATEX;
+}
+
+inline int LogicalEngineFrom(EngineType et, int algo) {
+    if (et == ENGINE_SAMPLER)
+        return (algo == (int)ALGO_GRANULAR) ? LENG_GRAIN : LENG_SAMPLE;
+    if (algo == (int)ALGO_CARRIER_MOD) return LENG_FM;
+    if (algo == (int)ALGO_PERC) return LENG_PERC;
+    if (algo == (int)ALGO_COMB) return LENG_COMB;
+    if (algo == (int)ALGO_RUNG) return LENG_RUNG;
+    if (algo == (int)ALGO_PRISM) return LENG_PRISM;
+    if (algo == (int)ALGO_LATEX) return LENG_LATEX;
+    return LENG_DUAL_OSC;
+}
+
+inline const char* LogicalEngineName(int id) {
+    switch (id) {
+        case LENG_DUAL_OSC: return "DUAL OSC";
+        case LENG_FM:       return "FM";
+        case LENG_SAMPLE:   return "SAMPLE";
+        case LENG_GRAIN:    return "GRAIN";
+        case LENG_PERC:     return "PERC";
+        case LENG_COMB:     return "COMB";
+        case LENG_RUNG:     return "RUNG";
+        case LENG_PRISM:    return "PRISM";
+        case LENG_LATEX:    return "LATEX";
+        default:            return "DUAL OSC";
+    }
+}
+
+inline void SetLogicalEngine(Track& trk, int leng) {
+    switch (leng) {
+        case LENG_LATEX:
+            if (!TrackIsLatex(trk)) {
+                trk.morph=60; trk.coarse=0; trk.fine=0; trk.volume=85;
+                trk.attack=0; trk.decay=65; trk.sustain=75; trk.release=25;
+                trk.morph2=25; trk.coarse2=60; trk.fine2=35; trk.volume2=75;
+                trk.attack2=0; trk.decay2=75; trk.sustain2=70; trk.release2=20;
+                trk.fmFeedback=65; trk.noiseVolume=0;
+                trk.pitchSweepDepth=0; trk.pitchSweepTime=0;
+                trk.filterCutoff=95; trk.filterResonance=10; trk.filterEnvDepth=0;
+                trk.masterVolume=99;
+            }
+            trk.engineType=ENGINE_SYNTH; trk.algorithm=ALGO_LATEX;
+            break;
+        case LENG_PRISM:
+            if (!TrackIsPrism(trk)) {
+                trk.morph=25; trk.coarse=0; trk.fine=0; trk.volume=85;
+                trk.attack=0; trk.decay=65; trk.sustain=70; trk.release=25;
+                trk.morph2=33; trk.coarse2=55; trk.fine2=0; trk.volume2=25;
+                trk.attack2=0; trk.decay2=70; trk.sustain2=0; trk.release2=30;
+                trk.fmFeedback=20; trk.noiseVolume=0;
+                trk.pitchSweepDepth=0; trk.pitchSweepTime=0;
+                trk.filterCutoff=90; trk.filterResonance=10; trk.filterEnvDepth=0;
+                trk.masterVolume=99;
+            }
+            trk.engineType=ENGINE_SYNTH; trk.algorithm=ALGO_PRISM;
+            break;
+        case LENG_RUNG:
+            // A new identity gets a playable starting patch once on entry.
+            // File loaders sanitize the stored algorithm directly, so saved
+            // RUNG sounds retain all their parameter values.
+            if (!TrackIsRung(trk)) {
+                trk.morph=30; trk.coarse=0; trk.fine=0; trk.volume=85;
+                trk.attack=0; trk.decay=55; trk.sustain=70; trk.release=25;
+                trk.morph2=25; trk.coarse2=-12; trk.fine2=7; trk.volume2=45;
+                trk.attack2=0; trk.decay2=65; trk.sustain2=65; trk.release2=30;
+                trk.fmFeedback=40; trk.noiseVolume=0;
+                trk.pitchSweepDepth=0; trk.pitchSweepTime=0;
+                trk.filterCutoff=85; trk.filterResonance=15; trk.filterEnvDepth=0;
+                trk.masterVolume=85;
+            }
+            trk.engineType=ENGINE_SYNTH; trk.algorithm=ALGO_RUNG;
+            break;
+        case LENG_FM:
+            trk.engineType = ENGINE_SYNTH;
+            trk.algorithm = ALGO_CARRIER_MOD;
+            break;
+        case LENG_SAMPLE:
+            trk.engineType = ENGINE_SAMPLER;
+            trk.algorithm = ALGO_SAMPLE;
+            break;
+        case LENG_GRAIN:
+            trk.engineType = ENGINE_SAMPLER;
+            trk.algorithm = ALGO_GRANULAR;
+            break;
+        case LENG_PERC:
+            trk.engineType = ENGINE_SYNTH;
+            trk.algorithm = ALGO_PERC;
+            break;
+        case LENG_COMB:
+            trk.engineType = ENGINE_SYNTH;
+            trk.algorithm = ALGO_COMB;
+            break;
+        default:
+            trk.engineType = ENGINE_SYNTH;
+            trk.algorithm = ALGO_PARALLEL;
+            break;
+    }
+}
+
+// Perc/Comb/Rung/Prism/Latex are track-level identities. Sample/Grain and Dual Osc/FM step
+// locks stay valid; a leftover 0/1 lock must not hijack Perc or unmute Comb.
+inline int ResolveTrackAlgorithm(const Track& trk, const StepParams& sp) {
+    if (trk.engineType == ENGINE_SAMPLER) {
+        int algo = (sp.algorithm == -1) ? trk.algorithm : sp.algorithm;
+        return SanitizeAlgorithm(ENGINE_SAMPLER, algo);
+    }
+    if (trk.algorithm == ALGO_PERC || trk.algorithm == ALGO_COMB || trk.algorithm == ALGO_RUNG || trk.algorithm == ALGO_PRISM || trk.algorithm == ALGO_LATEX)
+        return trk.algorithm;
+    int algo = (sp.algorithm == -1) ? trk.algorithm : sp.algorithm;
+    if (algo == ALGO_PERC || algo == ALGO_COMB || algo == ALGO_RUNG || algo == ALGO_PRISM || algo == ALGO_LATEX)
+        return trk.algorithm;
+    return SanitizeAlgorithm(ENGINE_SYNTH, algo);
 }
 
 // C4 (MIDI 60) is slice 0; chromatic notes wrap forever around the kit.

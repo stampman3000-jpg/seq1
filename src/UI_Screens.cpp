@@ -3,12 +3,16 @@
 #include "Globals.hpp"
 #include <string>
 #include <algorithm>
+#include <iterator>
 #include <cstring>
 #include <cstdio> // Required for snprintf
 #include <cmath>
 #include "Audio_Engine.hpp"
 #include "Sampler_Engine.hpp"
 #include "Midi_Manager.hpp"
+
+int enginePopupTab = 0;
+int fxPopupCursor = 0;
 
 // Helper function to build the active/queued pattern indicator string dynamically
 static std::string GetPatternHeaderString() {
@@ -299,9 +303,11 @@ void DrawSequencerScreen(const UIState& state) {
         DrawMicrotimingPopup(state);
     }
 }*/
-// Complete main rendering engine for Page 3: SYNTH
-void DrawSynthScreen(const UIState& state) {
-    std::string headerTrack = "TRACK " + std::to_string(state.selectedTrack + 1) + " " + GetPatternHeaderString();
+// One screen per engine, with the existing input grid and lock semantics.
+#include "UI_EngineScreen.hpp"
+
+static void DrawExistingUsbScreen(const UIState& state) {
+    std::string headerTrack = "T" + std::to_string(state.selectedTrack + 1) + " " + GetPatternHeaderString();
     Draw5x5String(headerTrack.c_str(), 2, 1, UI_VALUE);
     
     std::string bpmStr = std::to_string((int)state.tempo) + "BPM";
@@ -314,7 +320,9 @@ void DrawSynthScreen(const UIState& state) {
     const StepParams& sp = trk.steps[state.cursorStep].params; // Read overrides from active step
 
     extern bool g_hardwareEncoderClicked;
-        bool isAltHeld = (IsKeyDown(KEY_X) && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT)) || g_hardwareEncoderClicked;    auto GetEffectiveVal = [&](int stepVal, int trackVal, int drawX, int drawY, bool& isLocked) {
+    bool isAltHeld = IsKeyDown(KEY_X) || g_hardwareEncoderClicked;
+    const int visibleAlgorithm = isAltHeld ? ResolveTrackAlgorithm(trk, sp) : trk.algorithm;
+    auto GetEffectiveVal = [&](int stepVal, int trackVal, int drawX, int drawY, bool& isLocked) {
         if (!isAltHeld) {
             isLocked = false;
             return trackVal;
@@ -357,513 +365,22 @@ void DrawSynthScreen(const UIState& state) {
 
         DrawLevelBars(effLvl, 214, 18, 13, 28, lvlSelected, UI_VALUE);
         DrawSelectableLabel3x5("LVL", 212, 54, lvlSelected, UI_LABEL);
-    } else if (trk.engineType == ENGINE_SAMPLER) {
-        // --- SAMPLER ENGINE VIEWPORT ---
-        bool lockedAlgo = false;
-        int effAlgo = GetEffectiveVal(sp.algorithm, trk.algorithm, 15, 53, lockedAlgo);
-
-        if (effAlgo == ALGO_GRANULAR) {
-            Draw5x5String("ENG: GRANULAR", 76, 1, UI_LABEL);
-        } else {
-            Draw5x5String("ENG: SAMPLE", 76, 1, UI_LABEL);
-        }
-
-        int displayStep = isAltHeld ? (state.cursorStep + 1) : (state.playhead + 1);
-        std::string stepStr = "STEP: " + std::to_string(displayStep);
-        Draw5x5String(stepStr.c_str(), 168, 1, UI_VALUE);
-
-        DrawVDivider(179);
-
-        DrawPixelRectLines(3, 11, 101, 25, UI_CHROME);
-        
-        bool lockedDivs = false;
-        int divs = GetEffectiveVal(sp.sliceDivisions, trk.sliceDivisions, 86, 53, lockedDivs);
-        if (divs < 1) divs = 1;
-
-        // Render pre-calculated waveform representation of loaded sample from visual cache
-                bool lockedSamp = false;
-                int samp = GetEffectiveVal(sp.sampleSlot, trk.sampleSlot, 38, 53, lockedSamp);
-                const auto& pcm = g_samplePool[samp].pcmData;
-                const auto& peaks = g_samplePool[samp].visualPeaks;
-
-                if (!pcm.empty()) {
-                    for (int i = 0; i < 97; ++i) {
-                        int peakHeight = peaks[i];
-                        int px = 5 + i;
-                        if (peakHeight > 0) {
-                            DrawLine(px, 23 - peakHeight, px, 23 + peakHeight, UI_VALUE);
-                        } else {
-                            DrawPixel(px, 23, UI_VALUE); // Baseline dot
-                        }
-                    }
-                } else {
-                    // Empty slot baseline representation
-                    DrawPixelLine(5, 23, 101, 23, UI_VALUE);
-                    Draw3x5String("EMPTY SLOT", 32, 21, UI_LABEL);
-                }
-
-        if (effAlgo == ALGO_SAMPLE) {
-            const Step& step = trk.steps[state.cursorStep];
-            int activeSlice = 0;
-            if (divs > 1 && step.note >= 0) {
-                activeSlice = SliceIndexFromMidi(step.note, divs);
-            }
-            float sliceWidth = 97.0f / divs;
-            
-            for (int i = 1; i < divs; ++i) {
-                int tickX = 5 + (int)(i * sliceWidth);
-                DrawLine(tickX, 11, tickX, 13, UI_VALUE);
-                DrawLine(tickX, 33, tickX, 35, UI_VALUE);
-            }
-
-            int startX = 5 + (int)(activeSlice * sliceWidth);
-            int endX = 5 + (int)((activeSlice + 1) * sliceWidth);
-
-            // Top-Left [
-            DrawPixel(startX, 12, UI_VALUE); DrawPixel(startX, 13, UI_VALUE); DrawPixel(startX, 14, UI_VALUE);
-            DrawPixel(startX + 1, 12, UI_VALUE); DrawPixel(startX + 2, 12, UI_VALUE);
-
-            // Top-Right ]
-            DrawPixel(endX - 1, 12, UI_VALUE); DrawPixel(endX - 1, 13, UI_VALUE); DrawPixel(endX - 1, 14, UI_VALUE);
-            DrawPixel(endX - 2, 12, UI_VALUE); DrawPixel(endX - 3, 12, UI_VALUE);
-
-            // Bottom-Left [
-            DrawPixel(startX, 34, UI_VALUE); DrawPixel(startX, 33, UI_VALUE); DrawPixel(startX, 32, UI_VALUE);
-            DrawPixel(startX + 1, 34, UI_VALUE); DrawPixel(startX + 2, 34, UI_VALUE);
-
-            // Bottom-Right ]
-            DrawPixel(endX - 1, 34, UI_VALUE); DrawPixel(endX - 1, 33, UI_VALUE); DrawPixel(endX - 1, 32, UI_VALUE);
-            DrawPixel(endX - 2, 34, UI_VALUE); DrawPixel(endX - 3, 34, UI_VALUE);
-        }
-
-        bool lockedSS = false;
-        int effSS = GetEffectiveVal(sp.sampleStart, trk.sampleStart, 110, 53, lockedSS);
-        int ss_x = 5 + (effSS * 97) / 99;
-
-        bool lockedSL = false;
-        int effSL = GetEffectiveVal(sp.sampleLength, trk.sampleLength, 133, 53, lockedSL);
-        int se_val = effSS + effSL;
-        if (se_val > 99) se_val = 99;
-        int se_x = 5 + (se_val * 97) / 99;
-
-        for (int dy = 12; dy <= 34; dy += 2) {
-            DrawPixel(ss_x, dy, UI_VALUE);
-            DrawPixel(se_x, dy, UI_VALUE);
-        }
-
-        // Determine selector states for Row 1
-        bool ssSelected = (state.synthGridRow == 1 && state.synthGridCol == 1);
-        bool seSelected = (state.synthGridRow == 1 && state.synthGridCol == 2);
-        bool lsSelected = (state.synthGridRow == 1 && state.synthGridCol == 3);
-        bool leSelected = (state.synthGridRow == 1 && state.synthGridCol == 4);
-
-        int ss_text_x = ss_x - 3;
-        int se_text_x = se_x - 3;
-        if (std::abs(ss_text_x - se_text_x) < 10) {
-            se_text_x = ss_text_x + 10; // Shift SE right if too close to SS
-        }
-
-        // Highlight SS on selection
-        DrawSelectableLabel3x5("SS", ss_text_x, 38, ssSelected, UI_LABEL);
-
-        // Highlight SE on selection
-        DrawSelectableLabel3x5("SE", se_text_x, 38, seSelected, UI_LABEL);
-
-        bool lockedLoop = false;
-        int effLoop = GetEffectiveVal(sp.sampleLoop, trk.sampleLoop, 15, 44, lockedLoop);
-        if (effLoop == 1) {
-            bool lockedLS = false;
-            int effLS = GetEffectiveVal(sp.loopStart, trk.loopStart, 3, 38, lockedLS);
-            int ls_x = 5 + (effLS * 97) / 99;
-
-            bool lockedLE = false;
-            int effLE = GetEffectiveVal(sp.loopEnd, trk.loopEnd, 2, 53, lockedLE);
-            int le_x = 5 + (effLE * 97) / 99;
-
-            for (int dy = 12; dy <= 34; dy += 4) {
-                DrawPixel(ls_x, dy, UI_VALUE);
-                DrawPixel(le_x, dy, UI_VALUE);
-            }
-
-            int ls_text_x = ls_x - 3;
-            int le_text_x = le_x - 3;
-            if (std::abs(ls_text_x - le_text_x) < 10) {
-                le_text_x = ls_text_x + 10; // Shift LE right if too close to LS
-            }
-
-            // Highlight LS on selection
-            DrawSelectableLabel3x5("LS", ls_text_x, 38, lsSelected, UI_LABEL);
-
-            // Highlight LE on selection
-            DrawSelectableLabel3x5("LE", le_text_x, 38, leSelected, UI_LABEL);
-        }
-
-        bool col0Row1Selected = (state.synthGridRow == 1 && state.synthGridCol == 0);
-        bool col0Row2Selected = (state.synthGridRow == 2 && state.synthGridCol == 0);
-
-        if (effLoop == 0) {
-            if (col0Row1Selected) {
-                DrawRectangle(2, 44, 11, 7, UI_ACTIVE);
-                Draw3x5String("1S", 4, 45, UI_BG);
-                Draw3x5String("LP", 18, 45, UI_LABEL);
-            } else {
-                DrawPixelRectLines(2, 44, 11, 7, UI_CHROME);
-                Draw3x5String("1S", 4, 45, UI_LABEL);
-                Draw3x5String("LP", 18, 45, UI_LABEL);
-            }
-        } else {
-            if (col0Row1Selected) {
-                DrawRectangle(16, 44, 11, 7, UI_VALUE);
-                Draw3x5String("1S", 4, 45, UI_LABEL);
-                Draw3x5String("LP", 18, 45, UI_BG);
-            } else {
-                Draw3x5String("1S", 4, 45, UI_LABEL);
-                Draw3x5String("LP", 18, 45, UI_LABEL);
-                DrawPixelRectLines(16, 44, 11, 7, UI_CHROME);
-            }
-        }
-
-        // --- COLUMN 0 ROW 2: Slicing vs Granular Algorithm ---
-        if (effAlgo == ALGO_SAMPLE) {
-            if (col0Row2Selected) {
-                DrawRectangle(2, 53, 11, 7, UI_ACTIVE);
-                Draw3x5String("SL", 4, 54, UI_BG);
-                Draw3x5String("GR", 18, 54, UI_LABEL);
-            } else {
-                DrawPixelRectLines(2, 53, 11, 7, UI_CHROME);
-                Draw3x5String("SL", 4, 54, UI_LABEL);
-                Draw3x5String("GR", 18, 54, UI_LABEL);
-            }
-        } else {
-            if (col0Row2Selected) {
-                DrawRectangle(16, 53, 11, 7, UI_VALUE);
-                Draw3x5String("SL", 4, 54, UI_LABEL);
-                Draw3x5String("GR", 18, 54, UI_BG);
-            } else {
-                Draw3x5String("SL", 4, 54, UI_LABEL);
-                Draw3x5String("GR", 18, 54, UI_LABEL);
-                DrawPixelRectLines(16, 53, 11, 7, UI_CHROME);
-            }
-        }
-
-        // --- COLUMN 1 ROW 2: SAMP (Active Pool Wave Selector) ---
-        bool sampSelected = (state.synthGridRow == 2 && state.synthGridCol == 1);
-        std::string sampName = g_samplePool[samp].name;
-        if (sampName.length() > 4) sampName = sampName.substr(0, 4); // Truncate to 4 characters
-        
-        char sampBuf[32];
-        snprintf(sampBuf, sizeof(sampBuf), "%02d:%s", samp + 1, sampName.c_str());
-
-        if (sampSelected) {
-            DrawRectangle(38, 53, 44, 7, UI_ACTIVE);
-            Draw3x5String("SMP", 40, 54, UI_BG);
-            Draw3x5String(sampBuf, 56, 54, UI_BG);
-        } else {
-            Draw3x5String("SMP", 40, 54, UI_LABEL);
-            Draw3x5String(sampBuf, 56, 54, UI_VALUE);
-        }
-
-        // --- COLUMN 2 ROW 2: SL.DIV (DV) ---
-        // Exclusively handles Slice divisions now that LE has moved to Row 1
-        bool col2Selected = (state.synthGridRow == 2 && state.synthGridCol == 2);
-        if (effAlgo == ALGO_SAMPLE) {
-            std::string sdivStr = std::to_string(divs);
-            Draw3x5String(sdivStr.c_str(), 88, 46, UI_VALUE); // Centered above box
-            if (col2Selected) {
-                DrawRectangle(84, 53, 21, 7, UI_ACTIVE);
-                Draw3x5String("DV", 86, 54, UI_BG);
-            } else {
-                DrawPixelRectLines(84, 53, 21, 7, UI_CHROME);
-                Draw3x5String("DV", 86, 54, UI_LABEL);
-            }
-        }
-
-        // Envelope 1 parameters (Shifted rightward to Columns 5, 6, 7, and 8)
-        bool lAtk = false, lDec = false, lSus = false, lRel = false;
-        int effAtk = GetEffectiveVal(sp.attack, trk.attack, 111, 27, lAtk);
-        int effDec = GetEffectiveVal(sp.decay, trk.decay, 128, 27, lDec);
-        int effSus = GetEffectiveVal(sp.sustain, trk.sustain, 145, 27, lSus);
-        int effRel = GetEffectiveVal(sp.release, trk.release, 162, 27, lRel);
-
-        DrawAdsrEnvelope(effAtk, effDec, effSus, effRel, 107, 11, 67, 14, UI_VALUE);
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 5) {
-            DrawRectangle(110, 26, 7, 7, UI_ACTIVE);
-            Draw5x5Char('A', 111, 27, UI_BG);
-        } else {
-            Draw5x5Char('A', 111, 27, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 6) {
-            DrawRectangle(127, 26, 7, 7, UI_ACTIVE);
-            Draw5x5Char('D', 128, 27, UI_BG);
-        } else {
-            Draw5x5Char('D', 128, 27, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 7) {
-            DrawRectangle(144, 26, 7, 7, UI_ACTIVE);
-            Draw5x5Char('S', 145, 27, UI_BG);
-        } else {
-            Draw5x5Char('S', 145, 27, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 8) {
-            DrawRectangle(161, 26, 7, 7, UI_ACTIVE);
-            Draw5x5Char('R', 162, 27, UI_BG);
-        } else {
-            Draw5x5Char('R', 162, 27, UI_LABEL);
-        }
-
-        // Tunings & Slide Positions (Columns 3, 4, 5)
-        bool lCrs = false, lFine = false, lPos = false;
-        int crsVal = GetEffectiveVal(sp.sampleTune, trk.sampleTune, 111, 54, lCrs);
-        int fineVal = GetEffectiveVal(sp.fine2, trk.fine2, 134, 54, lFine);
-        int posVal = GetEffectiveVal(sp.grainPosition, trk.grainPosition, 161, 54, lPos);
-
-        DrawSlider(crsVal, -24, 24, 107, 46, 21, (state.synthGridRow == 2 && state.synthGridCol == 3), true, UI_VALUE);
-        DrawSelectableLabel("CRS", 111, 54, state.synthGridRow == 2 && state.synthGridCol == 3, UI_LABEL);
-
-        DrawSlider(fineVal, -99, 99, 132, 46, 21, (state.synthGridRow == 2 && state.synthGridCol == 4), true, UI_VALUE);
-        DrawSelectableLabel("FINE", 134, 54, state.synthGridRow == 2 && state.synthGridCol == 4, UI_LABEL);
-
-        // POS is always 0..99. In slice mode it is a start point inside the
-        // slice the MIDI note selected, not a slice picker.
-        DrawSlider(posVal, 0, 99, 157, 46, 21, (state.synthGridRow == 2 && state.synthGridCol == 5), true, UI_VALUE);
-        DrawSelectableLabel("POS", 161, 54, state.synthGridRow == 2 && state.synthGridCol == 5, UI_LABEL);
-
-        // Columns 9, 10, 11
-        bool pdSelected   = (state.synthGridRow == 1 && state.synthGridCol == 9);
-        bool ptSelected   = (state.synthGridRow == 1 && state.synthGridCol == 10);
-        bool bcSelected   = (state.synthGridRow == 1 && state.synthGridCol == 11);
-        bool mvolSelected = (state.synthGridRow == 1 && state.synthGridCol == 12);
-
-        bool lPd = false, lPt = false, lBc = false, lMvol = false;
-        int effPd = GetEffectiveVal(sp.pitchSweepDepth, trk.pitchSweepDepth, 184, 27, lPd);
-        int effPt = GetEffectiveVal(sp.pitchSweepTime, trk.pitchSweepTime, 197, 27, lPt);
-        int effBc = GetEffectiveVal(sp.bitRed, trk.bitRed, 220, 27, lBc);
-        int effMvol = GetEffectiveVal(sp.volume, trk.volume, 239, 27, lMvol);
-        
-        DrawPitchCurve(effPd, effPt, 184, 11, 23, 14, (pdSelected || ptSelected), UI_VALUE);
-        DrawConcentricSquares(effBc, 212, 11, 23, 14, bcSelected, UI_VALUE);
-        DrawLevelBars(effMvol, 240, 11, 13, 14, mvolSelected, UI_VALUE);
-
-        DrawSelectableLabel3x5("PD", 184, 27, pdSelected, UI_LABEL);
-        Draw3x5String("/", 193, 27, UI_LABEL);
-        DrawSelectableLabel3x5("PT", 197, 27, ptSelected, UI_LABEL);
-
-        DrawSelectableLabel3x5("BC", 220, 27, bcSelected, UI_LABEL);
-
-        DrawSelectableLabel3x5("M.VOL", 239, 27, mvolSelected, UI_LABEL);
-       
-        // Granular Rings / Spacing parameter panel (Columns 6, 7, 8)
-        bool lSz = false, lDens = false, lScat = false;
-        int effSz = GetEffectiveVal(sp.grainSize, trk.grainSize, 184, 55, lSz);
-        int effDens = GetEffectiveVal(sp.grainDensity, trk.grainDensity, 210, 55, lDens);
-        int effScat = GetEffectiveVal(sp.grainScatter, trk.grainScatter, 234, 55, lScat);
-
-        DrawGranularRings(effSz, effDens, effScat, 218, 44, UI_VALUE);
-        
-        bool sizeSelected = (state.synthGridRow == 2 && state.synthGridCol == 6);
-        bool densSelected = (state.synthGridRow == 2 && state.synthGridCol == 7);
-        bool scatSelected = (state.synthGridRow == 2 && state.synthGridCol == 8);
-
-        DrawSelectableLabel3x5("SIZE", 184, 55, sizeSelected, UI_LABEL);
-
-        DrawSelectableLabel3x5("DENS", 210, 55, densSelected, UI_LABEL);
-
-        DrawSelectableLabel3x5("SCAT", 234, 55, scatSelected, UI_LABEL);
-    } else { // --- SYNTH TRACK VIEWPORT ---
-        if (tracks[state.selectedTrack].algorithm == ALGO_CARRIER_MOD) {
-            Draw5x5String("ENGINE: FM (C/M)", 54, 1, UI_LABEL);
-        } else {
-            Draw5x5String("ENGINE: DUAL OSC", 54, 1, UI_LABEL);
-        }
-
-        int displayStep = isAltHeld ? (state.cursorStep + 1) : (state.playhead + 1);
-        std::string stepStr = "STEP: " + std::to_string(displayStep) + "  " + GetPatternHeaderString();
-        Draw5x5String(stepStr.c_str(), 148, 1, UI_VALUE);
-
-        DrawVDivider(179);
-
-        bool lMorph1 = false, lCrs1 = false, lFine1 = false, lVol1 = false;
-        int effMorph1 = GetEffectiveVal(sp.morph, trk.morph, 2, row1Y + 19, lMorph1);
-        int effCrs1 = GetEffectiveVal(sp.coarse, trk.coarse, 31, row1Y + 19, lCrs1);
-        int effFine1 = GetEffectiveVal(sp.fine, trk.fine, 56, row1Y + 19, lFine1);
-        int effVol1 = GetEffectiveVal(sp.volume, trk.volume, 82, row1Y + 19, lVol1);
-     
-        DrawSourceWaveform(effMorph1, 2, row1Y + 3, 23, 14, (state.synthGridRow == 1 && state.synthGridCol == 0), UI_VALUE);
-        DrawSlider(effCrs1, -24, 24, 31, row1Y + 9, 21, (state.synthGridRow == 1 && state.synthGridCol == 1), true, UI_VALUE);
-        DrawSlider(effFine1, -99, 99, 58, row1Y + 9, 21, (state.synthGridRow == 1 && state.synthGridCol == 2), true, UI_VALUE);
-        DrawLevelBars(effVol1, 84, row1Y + 3, 13, 14, (state.synthGridRow == 1 && state.synthGridCol == 3), UI_VALUE);
-
-        bool lAtk1 = false, lDec1 = false, lSus1 = false, lRel1 = false;
-        int effAtk1 = GetEffectiveVal(sp.attack, trk.attack, 111, row1Y + 19, lAtk1);
-        int effDec1 = GetEffectiveVal(sp.decay, trk.decay, 128, row1Y + 19, lDec1);
-        int effSus1 = GetEffectiveVal(sp.sustain, trk.sustain, 145, row1Y + 19, lSus1);
-        int effRel1 = GetEffectiveVal(sp.release, trk.release, 162, row1Y + 19, lRel1);
-
-        DrawAdsrEnvelope(effAtk1, effDec1, effSus1, effRel1, 107, row1Y + 3, 67, 14, UI_VALUE);
-        
-        Draw5x5String("WAVE", 2, row1Y + 19, UI_LABEL);
-        Draw5x5String("CRS", 31, row1Y + 19, UI_LABEL);
-        Draw5x5String("FINE", 56, row1Y + 19, UI_LABEL);
-        Draw5x5String("VOL", 82, row1Y + 19, UI_LABEL);
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 4) {
-            DrawRectangle(110, row1Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('A', 111, row1Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('A', 111, row1Y + 19, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 5) {
-            DrawRectangle(127, row1Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('D', 128, row1Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('D', 128, row1Y + 19, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 6) {
-            DrawRectangle(144, row1Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('S', 145, row1Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('S', 145, row1Y + 19, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 1 && state.synthGridCol == 7) {
-            DrawRectangle(161, row1Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('R', 162, row1Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('R', 162, row1Y + 19, UI_LABEL);
-        }
-
-        bool lMorph2 = false, lCrs2 = false, lFine2 = false, lVol2 = false;
-        int effMorph2 = GetEffectiveVal(sp.morph2, trk.morph2, 2, row2Y + 19, lMorph2);
-        int effCrs2 = GetEffectiveVal(sp.coarse2, trk.coarse2, 31, row2Y + 19, lCrs2);
-        int effFine2 = GetEffectiveVal(sp.fine2, trk.fine2, 56, row2Y + 19, lFine2);
-        int effVol2 = GetEffectiveVal(sp.volume2, trk.volume2, 82, row2Y + 19, lVol2);
-
-        DrawSourceWaveform(effMorph2, 2, row2Y + 3, 23, 14, (state.synthGridRow == 2 && state.synthGridCol == 0), UI_VALUE);
-        
-        if (tracks[state.selectedTrack].algorithm == ALGO_CARRIER_MOD) {
-            // RAT 0 = half-ratio; slider range 0..16, label shows 0.5 at zero
-            bool ratSel = (state.synthGridRow == 2 && state.synthGridCol == 1);
-            DrawSlider(effCrs2, 0, 16, 31, row2Y + 9, 21, ratSel, false, UI_VALUE);
-            const char* ratTxt = (effCrs2 == 0) ? "0.5" : nullptr;
-            char ratBuf[8];
-            if (!ratTxt) {
-                snprintf(ratBuf, sizeof(ratBuf), "%d", effCrs2);
-                ratTxt = ratBuf;
-            }
-            int valX = 31 + 21 / 2 - MeasureText5x5(ratTxt) / 2;
-            Draw5x5String(ratTxt, valX, row2Y + 9 - 6, UI_VALUE);
-            if (ratSel) UiCaptureFocusText("RAT", ratTxt);
-        } else {
-            DrawSlider(effCrs2, -24, 24, 31, row2Y + 9, 21, (state.synthGridRow == 2 && state.synthGridCol == 1), true, UI_VALUE);
-        }
-        
-        DrawSlider(effFine2, -99, 99, 58, row2Y + 9, 21, (state.synthGridRow == 2 && state.synthGridCol == 2), true, UI_VALUE);
-        DrawLevelBars(effVol2, 84, row2Y + 3, 13, 14, (state.synthGridRow == 2 && state.synthGridCol == 3), UI_VALUE);
-
-        bool lAtk2 = false, lDec2 = false, lSus2 = false, lRel2 = false;
-        int effAtk2 = GetEffectiveVal(sp.attack2, trk.attack2, 111, row2Y + 19, lAtk2);
-        int effDec2 = GetEffectiveVal(sp.decay2, trk.decay2, 128, row2Y + 19, lDec2);
-        int effSus2 = GetEffectiveVal(sp.sustain2, trk.sustain2, 145, row2Y + 19, lSus2);
-        int effRel2 = GetEffectiveVal(sp.release2, trk.release2, 162, row2Y + 19, lRel2);
-
-        DrawAdsrEnvelope(effAtk2, effDec2, effSus2, effRel2, 107, row2Y + 3, 67, 14, UI_VALUE);
-        
-        Draw5x5String("WAVE", 2, row2Y + 19, UI_LABEL);
-        if (tracks[state.selectedTrack].algorithm == ALGO_CARRIER_MOD) {
-            Draw5x5String("RAT", 31, row2Y + 19, UI_LABEL);
-            Draw5x5String("FINE", 56, row2Y + 19, UI_LABEL);
-            Draw5x5String("IDX", 82, row2Y + 19, UI_LABEL);
-        } else {
-            Draw5x5String("CRS", 31, row2Y + 19, UI_LABEL);
-            Draw5x5String("FINE", 56, row2Y + 19, UI_LABEL);
-            Draw5x5String("VOL", 82, row2Y + 19, UI_LABEL);
-        }
-
-        if (state.synthGridRow == 2 && state.synthGridCol == 4) {
-            DrawRectangle(110, row2Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('A', 111, row2Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('A', 111, row2Y + 19, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 2 && state.synthGridCol == 5) {
-            DrawRectangle(127, row2Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('D', 128, row2Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('D', 128, row2Y + 19, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 2 && state.synthGridCol == 6) {
-            DrawRectangle(144, row2Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('S', 145, row2Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('S', 145, row2Y + 19, UI_LABEL);
-        }
-        
-        if (state.synthGridRow == 2 && state.synthGridCol == 7) {
-            DrawRectangle(161, row2Y + 18, 7, 7, UI_ACTIVE);
-            Draw5x5Char('R', 162, row2Y + 19, UI_BG);
-        } else {
-            Draw5x5Char('R', 162, row2Y + 19, UI_LABEL);
-        }
-
-        bool pdSelected   = (state.synthGridRow == 1 && state.synthGridCol == 8);
-        bool ptSelected   = (state.synthGridRow == 1 && state.synthGridCol == 9);
-        bool fbSelected   = (state.synthGridRow == 1 && state.synthGridCol == 10);
-        bool mvolSelected = (state.synthGridRow == 1 && state.synthGridCol == 11);
-
-        bool lPd = false, lPt = false, lFb = false, lMvol = false;
-                int effPd = GetEffectiveVal(sp.pitchSweepDepth, trk.pitchSweepDepth, 184, 27, lPd);
-                int effPt = GetEffectiveVal(sp.pitchSweepTime, trk.pitchSweepTime, 197, 27, lPt);
-                int effFb = GetEffectiveVal(sp.fmFeedback, trk.fmFeedback, 220, 27, lFb);
-                int effMvol = GetEffectiveVal(sp.masterVolume, trk.masterVolume, 239, 27, lMvol); // <--- Swapped to masterVolume
-
-        DrawPitchCurve(effPd, effPt, 184, 11, 23, 14, (pdSelected || ptSelected), UI_VALUE);
-        DrawConcentricSquares(effFb, 212, 11, 23, 14, fbSelected, UI_VALUE);
-        DrawLevelBars(effMvol, 240, 11, 13, 14, mvolSelected, UI_VALUE);
-
-        DrawSelectableLabel3x5("PD", 184, 27, pdSelected, UI_LABEL);
-        Draw3x5String("/", 193, 27, UI_LABEL);
-        DrawSelectableLabel3x5("PT", 197, 27, ptSelected, UI_LABEL);
-
-        const char* fbLabel = (trk.algorithm == ALGO_PARALLEL) ? "AN" : "FB";
-                DrawSelectableLabel3x5(fbLabel, 220, 27, fbSelected, UI_VALUE);
-
-        DrawSelectableLabel3x5("M.VOL", 239, 27, mvolSelected, UI_LABEL);
-        // Draw PLY parameter under Sampler volume
-                bool plySelected = (state.synthGridRow == 2 && state.synthGridCol == 11);
-                bool lPly = false;
-                int effPly = GetEffectiveVal(sp.polyMode, trk.polyMode, 239, 55, lPly);
-
-                DrawSelectableLabel3x5((effPly == 0 ? "MN" : "PL"), 239, 55, plySelected, UI_VALUE);
-        bool naSelected   = (state.synthGridRow == 2 && state.synthGridCol == 8);
-        bool nhSelected   = (state.synthGridRow == 2 && state.synthGridCol == 9);
-        bool ndSelected   = (state.synthGridRow == 2 && state.synthGridCol == 10);
-        bool nvolSelected = (state.synthGridRow == 2 && state.synthGridCol == 11);
-
-        bool lNa = false, lNh = false, lNd = false, lNvol = false;
-        int effNa = GetEffectiveVal(sp.noiseAttack, trk.noiseAttack, 184, 55, lNa);
-        int effNh = GetEffectiveVal(sp.noiseHold, trk.noiseHold, 200, 55, lNh);
-        int effNd = GetEffectiveVal(sp.noiseDecay, trk.noiseDecay, 216, 55, lNd);
-        int effNvol = GetEffectiveVal(sp.noiseVolume, trk.noiseVolume, 239, 55, lNvol);
-
-        DrawAhdEnvelope(effNa, effNh, effNd, 184, 39, 51, 14, UI_VALUE);
-        DrawLevelBars(effNvol, 240, 39, 13, 14, nvolSelected, UI_VALUE);
-
-        DrawSelectableLabel3x5("N.A", 184, 55, naSelected, UI_LABEL);
-        Draw3x5String("/", 195, 55, UI_LABEL);
-        DrawSelectableLabel3x5("N.H", 200, 55, nhSelected, UI_LABEL);
-        Draw3x5String("/", 211, 55, UI_LABEL);
-        DrawSelectableLabel3x5("N.D", 216, 55, ndSelected, UI_LABEL);
-
-        DrawSelectableLabel3x5("N.VOL", 239, 55, nvolSelected, UI_LABEL);
     }
+    if (state.synthGridCol == 0) {
+        char source[16]; snprintf(source, sizeof(source), "%d", GetUsbCaptureIndex()+1);
+        UiCaptureFocusText("USB SOURCE", source);
+    } else {
+        char value[16]; snprintf(value, sizeof(value), "%d", isAltHeld && sp.masterVolume != -1 ? sp.masterVolume : trk.masterVolume);
+        UiCaptureFocusText("LEVEL", value);
+    }
+}
+
+void DrawSynthScreen(const UIState& state) {
+    if (tracks[state.selectedTrack].engineType == ENGINE_USB) {
+        DrawExistingUsbScreen(state);
+        return;
+    }
+    EngineUi::Draw(state);
 }
 
 void DrawFilterLfoPage(const UIState& state) {
@@ -871,7 +388,8 @@ void DrawFilterLfoPage(const UIState& state) {
     const StepParams& sp = trk.steps[state.cursorStep].params; // Overrides on active editing step
 
     // Local helper: gets effective value & renders dot next to label if locked
-    bool isAltHeld = IsKeyDown(KEY_X) && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT);
+    bool isAltHeld = (IsKeyDown(KEY_X) && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT)) ||
+                     g_hardwareEncoderClicked;
     auto GetEffectiveVal = [&](int stepVal, int trackVal, int drawX, int drawY, bool& isLocked) {
         if (!isAltHeld) {
             isLocked = false;
@@ -887,7 +405,7 @@ void DrawFilterLfoPage(const UIState& state) {
     };
 
     bool lType = false;
-    int effType = GetEffectiveVal(sp.filterType, trk.filterType, 60, 27, lType);
+    int effType = GetEffectiveVal(sp.filterType, trk.filterType, 79, 27, lType);
     if (effType < 0) effType = 0;
     if (effType > 4) effType = 4;
 
@@ -917,20 +435,36 @@ void DrawFilterLfoPage(const UIState& state) {
     DrawVDivider(128);
 
     bool lCut = false, lRes = false;
-    int effCut = GetEffectiveVal(sp.filterCutoff, trk.filterCutoff, 4, 27, lCut);
-    int effRes = GetEffectiveVal(sp.filterResonance, trk.filterResonance, 32, 27, lRes);
+    int effCut = GetEffectiveVal(sp.filterCutoff, trk.filterCutoff, 22, 27, lCut);
+    int effRes = GetEffectiveVal(sp.filterResonance, trk.filterResonance, 50, 27, lRes);
 
-    // Spacious Filter Curve (w = 80)
+    // Dim graph frames keep the active curves as the sharpest marks on OLED.
+    DrawPixelRectLines(3, 10, 85, 16, UI_CHROME);
     DrawFilterCurve(effCut, effRes, effType, 4, 11, 80, 14, UI_VALUE);
 
     bool lFAtk = false, lFDec = false, lFSus = false, lFRel = false;
-    int effFAtk = GetEffectiveVal(sp.filterAttack, trk.filterAttack, 12, 55, lFAtk);
-    int effFDec = GetEffectiveVal(sp.filterDecay, trk.filterDecay, 36, 55, lFDec);
-    int effFSus = GetEffectiveVal(sp.filterSustain, trk.filterSustain, 60, 55, lFSus);
-    int effFRel = GetEffectiveVal(sp.filterRelease, trk.filterRelease, 84, 55, lFRel);
+    int effFAtk = GetEffectiveVal(sp.filterAttack, trk.filterAttack, 19, 57, lFAtk);
+    int effFDec = GetEffectiveVal(sp.filterDecay, trk.filterDecay, 43, 57, lFDec);
+    int effFSus = GetEffectiveVal(sp.filterSustain, trk.filterSustain, 67, 57, lFSus);
+    int effFRel = GetEffectiveVal(sp.filterRelease, trk.filterRelease, 91, 57, lFRel);
 
-    // Squashed envelope height to 11 pixels, shifted down to y=42, and narrowed to w=84 to clear Column 3
-    DrawAdsrEnvelope(effFAtk, effFDec, effFSus, effFRel, 4, 42, 84, 11, UI_VALUE);
+    Draw3x5String("ENV", 5, 34, UI_LABEL);
+    DrawPixelRectLines(3, 39, 85, 16, UI_CHROME);
+    const int envX = 6, envY = 41, envW = 79, envH = 12;
+    const int ax = envX + std::clamp(effFAtk, 0, 99) * 19 / 99;
+    const int dx = ax + std::clamp(effFDec, 0, 99) * 19 / 99;
+    const int sy = envY + (99 - std::clamp(effFSus, 0, 99)) * (envH - 2) / 99;
+    const int rx = envX + envW - 1 - std::clamp(effFRel, 0, 99) * 19 / 99;
+    DrawPixelLine(envX, envY + envH - 1, ax, envY, UI_VALUE);
+    DrawPixelLine(ax, envY, dx, sy, UI_VALUE);
+    DrawPixelLine(dx, sy, rx, sy, UI_VALUE);
+    DrawPixelLine(rx, sy, envX + envW - 1, envY + envH - 1, UI_VALUE);
+    if (state.synthGridRow == 3 && state.synthGridCol >= 0 && state.synthGridCol <= 3) {
+        const int nodeX[4] = {ax, dx, rx, envX + envW - 1};
+        const int nodeY[4] = {envY, sy, sy, envY + envH - 1};
+        DrawRectangle(nodeX[state.synthGridCol] - 1, nodeY[state.synthGridCol] - 1,
+                      3, 3, UI_ACTIVE);
+    }
 
     auto DrawLeftLabel = [&](const char* lbl, int lx, int ly, bool selected, int boxW) {
         DrawSelectableLabel3x5(lbl, lx, ly, selected, UI_VALUE);
@@ -950,7 +484,7 @@ void DrawFilterLfoPage(const UIState& state) {
     DrawLeftLabel("DPT", 94, 26, (state.synthGridRow == 1 && state.synthGridCol == 3), 19);
 
     bool lFDpt = false;
-    int effFDpt = GetEffectiveVal(sp.filterEnvDepth, trk.filterEnvDepth, 94, 26, lFDpt);
+    int effFDpt = GetEffectiveVal(sp.filterEnvDepth, trk.filterEnvDepth, 114, 27, lFDpt);
     DrawDepthWedgeGraphic(effFDpt, 97, 11, 24, 14, (state.synthGridRow == 1 && state.synthGridCol == 3), UI_VALUE);
 
     // A, D, S, R are squeezed leftward to clear Column 3
@@ -1053,8 +587,12 @@ void DrawFilterLfoPage(const UIState& state) {
         DrawSelectableLabel3x5(modDesc, 134, yPos + 17, routingSelected, UI_VALUE);
     }; // Semicolon explicitly closes DrawLfoRow
 
-    std::string mod1Text = "LFO1MOD:TR " + std::to_string(state.selectedTrack + 1) + " C T";
-    std::string mod2Text = "LFO2MOD:TR " + std::to_string(state.selectedTrack + 1) + " M2";
+    const int route1Count = std::count_if(std::begin(trk.lfo1Slots), std::end(trk.lfo1Slots),
+        [](const ModSlot& slot) { return slot.destType != 0; });
+    const int route2Count = std::count_if(std::begin(trk.lfo2Slots), std::end(trk.lfo2Slots),
+        [](const ModSlot& slot) { return slot.destType != 0; });
+    std::string mod1Text = "LFO1 ROUTE " + std::to_string(route1Count) + "/3 >";
+    std::string mod2Text = "LFO2 ROUTE " + std::to_string(route2Count) + "/3 >";
 
     DrawLfoRow(1, 10, trk.lfo1Wave, trk.lfo1Speed, trk.lfo1Depth, trk.lfo1Trigger, trk.lfo1Sync, mod1Text.c_str());
     DrawLfoRow(3, 37, trk.lfo2Wave, trk.lfo2Speed, trk.lfo2Depth, trk.lfo2Trigger, trk.lfo2Sync, mod2Text.c_str());
@@ -1135,7 +673,8 @@ void DrawPlaceholderPage(const UIState& state) {
     Draw5x5String(headerTrack.c_str(), 2, 1, UI_VALUE);
 
     // Standardized Step Indicator (Declared once at the top)
-    bool isAltHeld = IsKeyDown(KEY_X) && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT);
+    bool isAltHeld = (IsKeyDown(KEY_X) && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT)) ||
+                     g_hardwareEncoderClicked;
     int displayStep = isAltHeld ? (state.cursorStep + 1) : (state.playhead + 1);
     std::string stepStr = "STEP: " + std::to_string(displayStep);
     Draw5x5String(stepStr.c_str(), 168, 1, UI_VALUE);
@@ -1177,6 +716,54 @@ void DrawPlaceholderPage(const UIState& state) {
         DrawSelectableLabel3x5(label, lx, ly, selected, UI_VALUE);
     };
 
+    if (trk.trackFxType == TRACK_FX_NONE) {
+        Draw5x5String("ADD TRACK FX", 50, 32, UI_VALUE);
+    } else if (trk.trackFxType == TRACK_FX_COMB ||
+               trk.trackFxType == TRACK_FX_FORMANT || trk.trackFxType == TRACK_FX_REVERB) {
+        const bool comb = trk.trackFxType == TRACK_FX_COMB;
+        const bool formant = trk.trackFxType == TRACK_FX_FORMANT;
+        const char* title = comb ? "COMB FILTER" : formant ? "FORMANT FILTER" : "DENSE REVERB";
+        Draw3x5String(title, formant ? 52 : 58, 13, UI_LABEL);
+        if (comb) DrawPixelLine(15, 20, 160, 20, UI_CHROME);
+        else if (formant) {
+            DrawPixelLine(15, 20, 160, 20, UI_CHROME);
+            for (int x : {28, 144}) {
+                DrawPixelLine(x - 3, 20, x, 17, UI_LABEL);
+                DrawPixelLine(x, 17, x + 3, 20, UI_LABEL);
+            }
+        } else {
+            for (int x = 16; x <= 158; x += 8) DrawPixelLine(x, 20, x + 3, 20, UI_CHROME);
+            for (int x : {42, 86, 130}) DrawPixelLine(x, 18, x, 22, UI_LABEL);
+        }
+        const char* combLabels[5] = {"TUNE", "FDB", "DAMP", "DRIVE", "MIX"};
+        const char* formLabels[5] = {"VOW", "SHF", "RES", "DRV", "MIX"};
+        const char* verbLabels[5] = {"SIZE", "DEC", "DAMP", "DIFF", "MIX"};
+        const char* const* labels = comb ? combLabels : formant ? formLabels : verbLabels;
+        const int trackVals[5] = {
+            comb ? trk.fxCombTune : formant ? trk.fxFormVowel : trk.fxVerbSize,
+            comb ? trk.fxCombFeedback : formant ? trk.fxFormShift : trk.fxVerbDecay,
+            comb ? trk.fxCombDamp : formant ? trk.fxFormReso : trk.fxVerbDamp,
+            comb ? trk.fxCombDrive : formant ? trk.fxFormDrive : trk.fxVerbDiffuse,
+            comb ? trk.fxCombMix : formant ? trk.fxFormMix : trk.fxVerbMix};
+        const int stepVals[5] = {
+            comb ? sp.fxCombTune : formant ? sp.fxFormVowel : sp.fxVerbSize,
+            comb ? sp.fxCombFeedback : formant ? sp.fxFormShift : sp.fxVerbDecay,
+            comb ? sp.fxCombDamp : formant ? sp.fxFormReso : sp.fxVerbDamp,
+            comb ? sp.fxCombDrive : formant ? sp.fxFormDrive : sp.fxVerbDiffuse,
+            comb ? sp.fxCombMix : formant ? sp.fxFormMix : sp.fxVerbMix};
+        const int cx[5] = {31, 86, 141, 59, 114};
+        const int cy[5] = {30, 30, 30, 44, 44};
+        const int col[5] = {0, 1, 2, 0, 1};
+        const int row[5] = {1, 1, 1, 3, 3};
+        for (int i = 0; i < 5; ++i) {
+            bool locked = false;
+            int value = GetEffectiveVal(stepVals[i], trackVals[i], cx[i] + 10, cy[i] - 5, locked);
+            bool selected = state.synthGridRow == row[i] && state.synthGridCol == col[i];
+            DrawOctagonKnob(cx[i], cy[i], (float)std::clamp(value, 0, 99) / 99.0f, selected, UI_VALUE);
+            DrawSelectableLabel3x5(labels[i], cx[i] - (int)std::strlen(labels[i]) * 2,
+                                   cy[i] + 9, selected, UI_VALUE);
+        }
+    } else {
     // Row 1 Encoders (TAPE FX Page 4, Columns 0 to 6)
     bool lMem = false, lHds = false, lSpr = false, lSpd = false, lTet = false, lDrf = false, lDrt = false;
     int effMem  = GetEffectiveVal(sp.tapeMemory, trk.tapeMemory, 14, 18, lMem);
@@ -1212,6 +799,7 @@ void DrawPlaceholderPage(const UIState& state) {
     DrawEncoder("SMR", effSmr, 0, 99, 110, 45, 4, 3, lSmr);
     DrawEncoder("SMS", effSms, 0, 99, 134, 45, 5, 3, lSms);
     DrawEncoder("MIX", effMix, 0, 99, 158, 45, 6, 3, lMix);
+    }
 
     // 3. Draw Right-Hand Side FX Sends Panel (x = 174 to 255)
     DrawVDivider(174);
@@ -1472,6 +1060,129 @@ void DrawPlaceholderPage(const UIState& state) {
                 Draw3x5String(state.menuFeedback, mx + (mw / 2) - (textWidth / 2), my + mh - 8, UI_VALUE);
             }
         }
+int BuildVoiceDestinations(const Track& target, int* out, int capacity) {
+    int count = 0;
+    auto add = [&](int id) { if (count < capacity) out[count++] = id; };
+    add(DEST_CUTOFF); add(DEST_RESONANCE); add(DEST_VOLUME);
+    if (target.engineType != ENGINE_USB) {
+        add(DEST_PITCH); add(DEST_DECAY);
+        if (target.engineType == ENGINE_SAMPLER) {
+            add(DEST_FINE2); add(DEST_SAMP_START); add(DEST_SAMP_POS);
+            if (target.algorithm == ALGO_GRANULAR) {
+                add(DEST_GRAN_SIZE); add(DEST_GRAN_DENS); add(DEST_GRAN_SCAT);
+            }
+        } else {
+            add(DEST_MORPH1); add(DEST_MORPH2); add(DEST_VOLUME2);
+            if (!TrackIsComb(target)) { add(DEST_FINE1); add(DEST_FINE2); }
+            add(DEST_ENGINE_SHAPE);
+            if (!TrackIsComb(target)) add(DEST_ENGINE_MOTION);
+        }
+    }
+    if (target.trackFxType == TRACK_FX_TAPE)
+        for (int id = DEST_TAPE_MEM; id <= DEST_TAPE_MIX; ++id) add(id);
+    else if (target.trackFxType == TRACK_FX_COMB)
+        for (int id = DEST_COMB_TUNE; id <= DEST_COMB_MIX; ++id) add(id);
+    else if (target.trackFxType == TRACK_FX_FORMANT)
+        for (int id = DEST_FORM_VOWEL; id <= DEST_FORM_MIX; ++id) add(id);
+    else if (target.trackFxType == TRACK_FX_REVERB)
+        for (int id = DEST_VERB_SIZE; id <= DEST_VERB_MIX; ++id) add(id);
+    return count;
+}
+
+bool VoiceDestinationAvailable(const Track& target, int destination) {
+    int ids[32];
+    const int count = BuildVoiceDestinations(target, ids, 32);
+    return std::find(ids, ids + count, destination) != ids + count;
+}
+
+const char* VoiceDestinationLabel(const Track& target, int destination) {
+    switch (destination) {
+    case DEST_CUTOFF: return "CUTOFF";
+    case DEST_RESONANCE: return "RES";
+    case DEST_VOLUME: return target.engineType == ENGINE_USB ? "USB VOL" :
+        TrackIsComb(target) ? "EXCITE" :
+        (target.engineType == ENGINE_SYNTH && target.algorithm == ALGO_CARRIER_MOD) ? "C.LEV" :
+        TrackIsPerc(target) ? "B.LEV" : "LEVEL";
+    case DEST_PITCH: return "PITCH";
+    case DEST_DECAY: return "DECAY";
+    case DEST_MORPH1:
+        if (target.engineType == ENGINE_SAMPLER) return "POS"; // legacy alias
+        if (TrackIsPrism(target)) return "SCAN";
+        if (TrackIsLatex(target)) return "GRIP";
+        if (TrackIsRung(target)) return "EDGE";
+        if (TrackIsComb(target)) return "TONE";
+        if (target.algorithm == ALGO_CARRIER_MOD) return "C.WAVE";
+        return TrackIsPerc(target) ? "BODY" : "WAVE A";
+    case DEST_MORPH2:
+        if (TrackIsPrism(target)) return "BANK";
+        if (TrackIsLatex(target)) return "SURF";
+        if (TrackIsRung(target)) return "MEM";
+        if (TrackIsComb(target)) return "LPF";
+        if (target.algorithm == ALGO_CARRIER_MOD) return "M.WAVE";
+        return TrackIsPerc(target) ? "STRIKE" : "WAVE B";
+    case DEST_VOLUME2:
+        if (TrackIsPrism(target)) return "SUB";
+        if (TrackIsLatex(target)) return "PUSH";
+        if (TrackIsRung(target)) return "LOG";
+        if (TrackIsComb(target)) return "DPT";
+        if (TrackIsPerc(target)) return "MIX";
+        return target.algorithm == ALGO_CARRIER_MOD ? "INDEX" : "VOL B";
+    case DEST_FINE1: return TrackIsRung(target) ? "FINE" : "FINE A";
+    case DEST_FINE2:
+        if (target.engineType == ENGINE_SAMPLER) return "FINE";
+        if (TrackIsPrism(target)) return "GRIT";
+        if (TrackIsLatex(target)) return "POS";
+        if (TrackIsRung(target)) return "CLK FIN";
+        return TrackIsPerc(target) ? "STR FIN" : "FINE B";
+    case DEST_SAMP_START: return "START";
+    case DEST_SAMP_POS: return "POS";
+    case DEST_GRAN_SIZE: return "G.SIZE";
+    case DEST_GRAN_DENS: return "G.DENS";
+    case DEST_GRAN_SCAT: return "G.SCAT";
+    case DEST_TAPE_MEM: return "T.MEM";
+    case DEST_TAPE_HDS: return "T.HDS";
+    case DEST_TAPE_SPR: return "T.SPR";
+    case DEST_TAPE_SPD: return "T.SPD";
+    case DEST_TAPE_TET: return "T.TET";
+    case DEST_TAPE_DRF: return "T.DRF";
+    case DEST_TAPE_DRT: return "T.DRT";
+    case DEST_TAPE_FDB: return "T.FDB";
+    case DEST_TAPE_FSP: return "T.FSP";
+    case DEST_TAPE_FSC: return "T.FSC";
+    case DEST_TAPE_FRZ: return "T.FRZ";
+    case DEST_TAPE_SMR: return "T.SMR";
+    case DEST_TAPE_SMS: return "T.SMS";
+    case DEST_TAPE_MIX: return "T.MIX";
+    case DEST_COMB_TUNE: return "C.TUN";
+    case DEST_COMB_FDBK: return "C.FDB";
+    case DEST_COMB_DAMP: return "C.DMP";
+    case DEST_COMB_DRIVE: return "C.DRV";
+    case DEST_COMB_MIX: return "C.MIX";
+    case DEST_FORM_VOWEL: return "F.VOW";
+    case DEST_FORM_SHIFT: return "F.SHFT";
+    case DEST_FORM_RESO: return "F.RES";
+    case DEST_FORM_DRIVE: return "F.DRV";
+    case DEST_FORM_MIX: return "F.MIX";
+    case DEST_VERB_SIZE: return "V.SIZE";
+    case DEST_VERB_DECAY: return "V.DEC";
+    case DEST_VERB_DAMP: return "V.DAMP";
+    case DEST_VERB_DIFFUSE: return "V.DIFF";
+    case DEST_VERB_MIX: return "V.MIX";
+    case DEST_ENGINE_SHAPE:
+        if (TrackIsRung(target)) return "RUNG";
+        if (TrackIsPrism(target)) return "WARP";
+        if (TrackIsLatex(target)) return "TENS";
+        return target.engineType == ENGINE_SYNTH && target.algorithm == ALGO_PARALLEL ? "ANLG" : "FB";
+    case DEST_ENGINE_MOTION:
+        if (TrackIsRung(target)) return "CLK";
+        if (TrackIsPrism(target)) return "TRVL";
+        if (TrackIsLatex(target)) return "SPD";
+        return target.engineType == ENGINE_SYNTH && target.algorithm == ALGO_PARALLEL ? "OSC B" :
+               target.engineType == ENGINE_SYNTH ? "RATIO" : "MOTION";
+    default: return "UNKNOWN";
+    }
+}
+
 // Modal Modulation Matrix Popup Menu Renderer (Fits comfortably within 256x64 canvas)
 void DrawModulationPopup(const UIState& state) {
     int mx = 20, my = 5, mw = 216, mh = 54;
@@ -1482,8 +1193,13 @@ void DrawModulationPopup(const UIState& state) {
 
     // Title Header
     char titleBuf[64];
-    snprintf(titleBuf, sizeof(titleBuf), "LFO %d MODULATION ROUTING", lfoPopupLfoIdx + 1);
-    Draw5x5String(titleBuf, mx + 20, my + 4, UI_VALUE);
+    snprintf(titleBuf, sizeof(titleBuf), "LFO %d ROUTING", lfoPopupLfoIdx + 1);
+    Draw5x5String(titleBuf, mx + 10, my + 4, UI_VALUE);
+    const char* fieldNames[4] = {"TYPE", "TRACK", "PARAM", "DEPTH"};
+    char focusBuf[32];
+    snprintf(focusBuf, sizeof(focusBuf), "SLOT %d/3 %s %d/4",
+             lfoPopupSlot + 1, fieldNames[std::clamp(lfoPopupField, 0, 3)], lfoPopupField + 1);
+    Draw3x5String(focusBuf, mx + 103, my + 4, UI_LABEL);
     DrawPixelLine(mx + 4, my + 11, mx + mw - 5, my + 11, UI_VALUE);
 
     const Track& trk = tracks[state.selectedTrack];
@@ -1494,6 +1210,7 @@ void DrawModulationPopup(const UIState& state) {
         int yPos = my + 15 + i * 11;
 
         bool isRowFocused = (lfoPopupSlot == i);
+        if (isRowFocused) DrawPixelRectLines(mx + 4, yPos - 2, mw - 8, 9, UI_CHROME);
 
         // Display Index Number
         char numBuf[16];
@@ -1522,47 +1239,19 @@ void DrawModulationPopup(const UIState& state) {
         }
 
         // --- FIELD 2: DESTINATION PARAMETER ---
-        std::string paramStr = "NONE   ";
-        if (m.destType == 1) {
-            if (m.destParam == DEST_CUTOFF)         paramStr = "CUTOFF ";
-            else if (m.destParam == DEST_RESONANCE) paramStr = "RES    ";
-            else if (m.destParam == DEST_VOLUME)    paramStr = "VOLUME ";
-            else if (m.destParam == DEST_MORPH1)    paramStr = "MORPH1 ";
-            else if (m.destParam == DEST_MORPH2)    paramStr = "MORPH2 ";
-            else if (m.destParam == DEST_PITCH)     paramStr = "PITCH  ";
-            else if (m.destParam == DEST_DECAY)     paramStr = "DECAY  ";
-                        else if (m.destParam == DEST_VOLUME2)   paramStr = "VOL2/FM";
-                        else if (m.destParam == DEST_SAMP_START) paramStr = "SMP_STR"; // ADDED [1]
-                        else if (m.destParam == DEST_GRAN_SIZE)  paramStr = "GR_SIZE"; // ADDED [1]
-                        else if (m.destParam == DEST_GRAN_DENS)  paramStr = "GR_DENS"; // ADDED [1]
-                        else if (m.destParam == DEST_GRAN_SCAT)  paramStr = "GR_SCAT"; // ADDED [1]
-                        else if (m.destParam == DEST_FINE1)     paramStr = "FINE1  ";
-                        else if (m.destParam == DEST_FINE2)     paramStr = "FINE2  ";
-                        else if (m.destParam == DEST_SAMP_POS)  paramStr = "POS    ";
-                        else if (m.destParam == DEST_TAPE_MEM)  paramStr = "T.MEM  ";
-            else if (m.destParam == DEST_TAPE_HDS)  paramStr = "T.HDS  ";
-            else if (m.destParam == DEST_TAPE_SPR)  paramStr = "T.SPR  ";
-            else if (m.destParam == DEST_TAPE_SPD)  paramStr = "T.SPD  ";
-            else if (m.destParam == DEST_TAPE_TET)  paramStr = "T.TET  ";
-            else if (m.destParam == DEST_TAPE_DRF)  paramStr = "T.DRF  ";
-            else if (m.destParam == DEST_TAPE_DRT)  paramStr = "T.DRT  ";
-            else if (m.destParam == DEST_TAPE_FDB)  paramStr = "T.FDB  ";
-            else if (m.destParam == DEST_TAPE_FSP)  paramStr = "T.FSP  ";
-            else if (m.destParam == DEST_TAPE_FSC)  paramStr = "T.FSC  ";
-            else if (m.destParam == DEST_TAPE_FRZ)  paramStr = "T.FRZ  ";
-            else if (m.destParam == DEST_TAPE_SMR)  paramStr = "T.SMR  ";
-            else if (m.destParam == DEST_TAPE_SMS)  paramStr = "T.SMS  ";
-            else if (m.destParam == DEST_TAPE_MIX)  paramStr = "T.MIX  ";
-        } else if (m.destType == 2) {
-            if (m.destParam == DEST_REV_MIX)        paramStr = "REV.MIX";
-            else if (m.destParam == DEST_DEL_MIX)   paramStr = "DEL.MIX";
-            else if (m.destParam == DEST_SAT_MIX)   paramStr = "SAT.MIX";
-            else if (m.destParam == DEST_PAN_MIX)   paramStr = "PAN.MIX";
-        }
-
+        const Track& target = tracks[std::clamp(m.destTrack, 0, 7)];
+        const bool savedOther = m.destType == 1 &&
+            !VoiceDestinationAvailable(target, m.destParam);
+        const char* paramLabel = m.destType == 1 ? VoiceDestinationLabel(target, m.destParam)
+            : m.destParam == DEST_REV_MIX ? "REV.MIX"
+            : m.destParam == DEST_DEL_MIX ? "DEL.MIX"
+            : m.destParam == DEST_SAT_MIX ? "SAT.MIX"
+            : m.destParam == DEST_PAN_MIX ? "PAN.MIX" : "UNKNOWN";
+        std::string paramStr = paramLabel;
         bool f2Selected = (isRowFocused && lfoPopupField == 2);
         if (m.destType != 0) {
             DrawSelectableLabel3x5(paramStr.c_str(), mx + 77, yPos, f2Selected, UI_VALUE);
+            if (savedOther) Draw3x5String("SAVED", mx + 155, yPos, UI_LABEL);
         } else {
             Draw3x5String(" - ", mx + 77, yPos, UI_CHROME);
         }
@@ -1582,6 +1271,72 @@ void DrawModulationPopup(const UIState& state) {
             Draw3x5String(" - ", mx + 117, yPos, UI_CHROME);
         }
     }
+    DrawPixelLine(mx + 4, my + 45, mx + mw - 5, my + 45, UI_CHROME);
+    const ModSlot& focus = lfoPopupLfoIdx == 0 ? trk.lfo1Slots[lfoPopupSlot] : trk.lfo2Slots[lfoPopupSlot];
+    if (focus.destType == 1) {
+        const Track& target = tracks[std::clamp(focus.destTrack, 0, 7)];
+        const char* engine = target.engineType == ENGINE_USB ? "USB" :
+            LogicalEngineName(LogicalEngineFrom(target.engineType, target.algorithm));
+        const char* insert = target.trackFxType == TRACK_FX_TAPE ? "TAPE" :
+            target.trackFxType == TRACK_FX_COMB ? "COMB" :
+            target.trackFxType == TRACK_FX_FORMANT ? "FORM" :
+            target.trackFxType == TRACK_FX_REVERB ? "VERB" : "NONE";
+        char context[48];
+        snprintf(context, sizeof(context), "T%d %s + %s", focus.destTrack + 1, engine, insert);
+        Draw3x5String(context, mx + 8, my + 48, UI_LABEL);
+        int ids[32];
+        const int count = BuildVoiceDestinations(target, ids, 32);
+        const int* found = std::find(ids, ids + count, focus.destParam);
+        char position[24];
+        if (found == ids + count) snprintf(position, sizeof(position), "SAVED ROUTE");
+        else snprintf(position, sizeof(position), "DEST %02d/%02d", int(found - ids) + 1, count);
+        Draw3x5String(position, mx + 147, my + 48, UI_VALUE);
+    } else {
+        Draw3x5String(focus.destType == 2 ? "GLOBAL FX ROUTE" : "ROUTE OFF", mx + 8, my + 48, UI_LABEL);
+    }
+}
+void DrawEnginePopup(const UIState& state) {
+    const int mx = 72, my = 1, mw = 112, mh = 62;
+    DrawRectangle(mx, my, mw, mh, UI_BG);
+    DrawPixelRectLines(mx, my, mw, mh, UI_VALUE);
+    DrawSelectableLabel3x5("SOUND", mx + 12, my + 3, enginePopupTab == 0, UI_VALUE);
+    Draw3x5String("< >", mx + 46, my + 3, UI_LABEL);
+    DrawSelectableLabel3x5("FX", mx + 68, my + 3, enginePopupTab == 1, UI_VALUE);
+    DrawPixelLine(mx + 4, my + 10, mx + mw - 5, my + 10, UI_VALUE);
+
+    const Track& trk = tracks[state.selectedTrack];
+    int current = (trk.engineType == ENGINE_USB)
+        ? -1
+        : LogicalEngineFrom(trk.engineType, trk.algorithm);
+
+    if (enginePopupTab == 1) {
+        const char* names[5] = {"NONE", "TAPE", "COMB", "FORMANT", "REVERB"};
+        for (int i = 0; i < 5; ++i) {
+            const int y = my + 15 + i * 9;
+            const bool selected = fxPopupCursor == i;
+            if (selected) DrawRectangle(mx + 4, y - 1, mw - 8, 8, UI_ACTIVE);
+            const Color ink = selected ? UI_BG : UI_VALUE;
+            Draw5x5String(names[i], mx + 22, y, ink);
+            if (trk.trackFxType == i) Draw3x5String("*", mx + 9, y, ink);
+        }
+        return;
+    }
+    constexpr int visibleRows=7;
+    const int first=std::max(0,enginePopupCursor-visibleRows+1);
+    char count[12];snprintf(count,sizeof(count),"%d/%d",enginePopupCursor+1,LOGICAL_ENGINE_COUNT);
+    Draw3x5String(count,mx+89,my+4,UI_LABEL);
+    for (int row=0;row<visibleRows && first+row<LOGICAL_ENGINE_COUNT;++row) {
+        const int i=first+row;
+        int y = my + 13 + row * 7;
+        bool selected = (enginePopupCursor == i);
+        if (selected)
+            DrawRectangle(mx + 4, y - 1, mw - 8, 7, UI_ACTIVE);
+        const char* name = LogicalEngineName(i);
+        Color col = selected ? UI_BG : UI_VALUE;
+        Draw3x5String(name, mx + 14, y, col);
+        if (i == current)
+            Draw3x5String("*", mx + 6, y, selected ? UI_BG : UI_VALUE);
+    }
 }
 void DrawDiagnosticsScreen(const UIState& state) {
     // Left column divider
@@ -1599,7 +1354,7 @@ void DrawDiagnosticsScreen(const UIState& state) {
     Draw3x5String(cpuBuf, 4, 12, UI_VALUE);
 
     char splitBuf[32];
-    snprintf(splitBuf, sizeof(splitBuf), "V:%02d T:%02d F:%02d",
+    snprintf(splitBuf, sizeof(splitBuf), "V:%02d I:%02d F:%02d",
              (int)g_audioCpuVoices, (int)g_audioCpuTape, (int)g_audioCpuFx);
     Draw3x5String(splitBuf, 4, 21, UI_VALUE);
     

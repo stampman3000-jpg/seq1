@@ -62,50 +62,79 @@ void StereoDelay::process(float inL, float inR, float& outL, float& outR, float 
 }
 
 // ==========================================
-// 2. STUDIO BUS GLUE COMPRESSOR
+// 2. PARALLEL DRUM PUNCH BUS (SAT SEND)
 // ==========================================
+// SAT still drives into the clipper; SYM still tilts the harmonics. TGT=0
+// leaves compression off. Above that, threshold is log-spaced from -8 to
+// -30 dBFS so the knob works on the already-attenuated send, with ratio and
+// a bounded wet makeup rising alongside. A 65 Hz detector HPF keeps sub
+// energy from collapsing the envelope; the audible path stays full-range.
 void GlueCompressor::process(float inL, float inR, float& outL, float& outR, float driveNorm, float symNorm, float tightNorm, float mixNorm, float sampleRate) {
-    float driveGain = 1.0f + driveNorm * 3.0f; // Up to +12dB boost
+    if (driveNorm != cachedDrive || symNorm != cachedSym ||
+        tightNorm != cachedTight || sampleRate != cachedSampleRate) {
+        cachedDrive = driveNorm;
+        cachedSym = symNorm;
+        cachedTight = tightNorm;
+        cachedSampleRate = sampleRate;
+
+        driveGain = 1.0f + driveNorm * 3.0f; // up to +12 dB
+        dcOffset = symNorm * 0.35f;
+
+        float safeRate = (sampleRate > 1000.0f) ? sampleRate : 48000.0f;
+        attackCoef = expf(-1.0f / (0.008f * safeRate));   // 8 ms, lets the dry transient through
+        releaseCoef = expf(-1.0f / (0.140f * safeRate));  // 140 ms body
+        hpfAlpha = 1.0f - expf(-2.0f * 3.14159265f * 65.0f / safeRate);
+
+        if (tightNorm <= 0.0f) {
+            compressOn = false;
+            threshold = 1.0f;
+            ratio = 1.0f;
+            makeup = 1.0f;
+        } else {
+            compressOn = true;
+            // Log interpolation: -8 dBFS at the first tick, -30 dBFS at 99.
+            constexpr float kLogHi = -0.921034037f;  // logf(10^(-8/20))
+            constexpr float kLogLo = -3.453877639f;  // logf(10^(-30/20))
+            threshold = expf(kLogHi + tightNorm * (kLogLo - kLogHi));
+            ratio = 1.0f + tightNorm * 11.0f; // 1:1 -> 12:1
+
+            float threshDb = -20.0f * log10f(threshold);
+            float compAmount = 1.0f - (1.0f / ratio);
+            float makeupDb = threshDb * compAmount * 0.28f;
+            if (makeupDb < 0.0f) makeupDb = 0.0f;
+            if (makeupDb > 8.0f) makeupDb = 8.0f;
+            makeup = expf(makeupDb * 0.115129255f); // 10^(dB/20)
+        }
+    }
+
     float drivenL = inL * driveGain;
     float drivenR = inR * driveGain;
 
-    float inputRMS = sqrtf((drivenL * drivenL + drivenR * drivenR) * 0.5f);
-    
-    static float lastSampleRate = 0.0f;
-        static float attackCoef = 0.9977f;
-        static float releaseCoef = 0.9998f;
+    // Detector-only HPF: audio is unchanged. Mid is enough — this send is mono.
+    float mid = (drivenL + drivenR) * 0.5f;
+    detectorLp += hpfAlpha * (mid - detectorLp);
+    float det = mid - detectorLp;
+    float inputLevel = fabsf(det);
 
-        if (sampleRate != lastSampleRate) {
-            lastSampleRate = sampleRate;
-            attackCoef = expf(-1.0f / (0.010f * sampleRate));
-            releaseCoef = expf(-1.0f / (0.150f * sampleRate));
-        }
-    
-    if (inputRMS > envelope) {
-        envelope = envelope * attackCoef + inputRMS * (1.0f - attackCoef);
+    if (inputLevel > envelope) {
+        envelope = envelope * attackCoef + inputLevel * (1.0f - attackCoef);
     } else {
-        envelope = envelope * releaseCoef + inputRMS * (1.0f - releaseCoef);
+        envelope = envelope * releaseCoef + inputLevel * (1.0f - releaseCoef);
     }
 
     float gainReduction = 1.0f;
-    if (tightNorm > 0.0f) {
-        float threshold = 1.0f - tightNorm * 0.99f;
-        float ratio = 1.0f + tightNorm * 11.0f;
-
-        if (envelope > threshold) {
-            // Linear-domain ratio: out = thresh + (in - thresh) / ratio.
-            // Same control feel as the old log/exp path without a transcendental
-            // per sample, which is the cost that showed up with SAT mix up.
-            float compressed = threshold + (envelope - threshold) / ratio;
-            gainReduction = compressed / envelope;
-        }
+    if (compressOn && envelope > threshold) {
+        // Linear-domain ratio: out = thresh + (in - thresh) / ratio.
+        float compressed = threshold + (envelope - threshold) / ratio;
+        gainReduction = compressed / envelope;
+        if (gainReduction > 1.0f) gainReduction = 1.0f;
+        if (gainReduction < 0.02f) gainReduction = 0.02f;
     }
 
-    float compressedL = drivenL * gainReduction;
-    float compressedR = drivenR * gainReduction;
+    float wetGain = gainReduction * makeup;
+    float compressedL = drivenL * wetGain;
+    float compressedR = drivenR * wetGain;
 
-    float dcOffset = symNorm * 0.35f;
-    
     auto SoftClip = [](float sample, float offset) {
         float x = sample + offset;
         if (x > 1.0f)  x = 1.0f;
@@ -115,6 +144,14 @@ void GlueCompressor::process(float inL, float inR, float& outL, float& outR, flo
 
     float saturatedL = SoftClip(compressedL, dcOffset);
     float saturatedR = SoftClip(compressedR, dcOffset);
+
+    if (!std::isfinite(saturatedL) || !std::isfinite(saturatedR) ||
+        !std::isfinite(envelope) || !std::isfinite(detectorLp)) {
+        envelope = 0.0f;
+        detectorLp = 0.0f;
+        saturatedL = inL;
+        saturatedR = inR;
+    }
 
     outL = inL * (1.0f - mixNorm) + saturatedL * mixNorm;
     outR = inR * (1.0f - mixNorm) + saturatedR * mixNorm;
