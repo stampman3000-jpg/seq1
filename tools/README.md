@@ -34,7 +34,7 @@ c++ -std=c++17 -O2 -I. -Isrc -I/opt/homebrew/include tools/test_engine_navigatio
 ./build/test-engine-navigation
 ```
 
-The renderer exports real CPU-framebuffer pixels with a synthetic sample fixture. It checks that all 136 valid controls visibly select and produce an edit readout, and creates contact sheets for visual review. These pixel comparisons detect missing selection/readout rendering, not semantic correctness or every possible overlap. The navigation check calls the actual input handlers for Sample/Grain algorithm locks, focus clamping and FM ratio edits. The commands above use Apple Silicon Homebrew paths; adjust include/library paths for another installation.
+The renderer exports real CPU-framebuffer pixels with a synthetic sample fixture. It checks that valid controls visibly select and produce an edit readout, and creates contact sheets for visual review. These pixel comparisons detect missing selection/readout rendering, not semantic correctness or every possible overlap. The navigation check calls the actual input handlers for Sample/Grain algorithm locks, focus clamping and FM ratio edits. The commands above use Apple Silicon Homebrew paths; adjust include/library paths for another installation.
 
 ## Selected engine UI / P-lock regression check
 
@@ -45,7 +45,7 @@ c++ -std=c++17 -O2 -I. -Isrc -I/opt/homebrew/include tools/test_engine_screen.cp
 ./build/test-engine-screen
 ```
 
-This check exercises the real draw function and all 136 engine bindings. It
+This check exercises the real draw function and all engine bindings. It
 checks signed overrides, focused and unfocused lock markers, removal of stale
 markers, and Sample/Grain algorithm inspection. It uses in-memory fixtures and
 never opens an audio device or a window.
@@ -128,3 +128,13 @@ python3 tools/run_sampler_lifetime_test.py
 AddressSanitizer checks sample-buffer replacement while sampler and granular
 voices are active, including pattern, project and sound-preset loads. Tests run
 with temporary data and do not open an audio device or the user's slots.
+
+## Sample-browser search
+
+```sh
+python3 tools/run_sample_browser_test.py
+```
+
+Tests filtering, hardware-style character editing, exact sample selection and
+import in a temporary library, plus the real OLED framebuffer. No audio device
+or user's sample library is opened.

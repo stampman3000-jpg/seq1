@@ -5,6 +5,8 @@
 #include <iterator>
 #include <cmath>
 #include <cctype>
+#include <cstring>
+#include <utility>
 #include "boot_animation.h"
 #include "Common.hpp"
 #include "Globals.hpp"
@@ -389,6 +391,112 @@ static int JumpFileListLetterGroup(int cursor, int dir) {
     return i;
 }
 
+// Sample search is a view of the directory snapshot, never a filesystem scan
+// per character. Paths stay intact so the selected result imports correctly.
+static std::vector<std::string> g_sampleSearchAll;
+static std::string g_sampleSearchBeforeEdit;
+static std::string g_pendingSamplePath;
+static constexpr int kSampleSearchMax = 20;
+static constexpr char kSampleSearchChars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./ ";
+
+static void SampleSearchApply() {
+    g_fileList.clear();
+    g_fileList.reserve(g_sampleSearchAll.size());
+    for (const auto& name : g_sampleSearchAll) {
+        auto match = std::search(name.begin(), name.end(),
+                                 g_sampleSearchQuery.begin(), g_sampleSearchQuery.end(),
+            [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) ==
+                       std::tolower(static_cast<unsigned char>(b));
+            });
+        if (g_sampleSearchQuery.empty() || match != name.end()) g_fileList.push_back(name);
+    }
+    fileBrowserCursor = g_fileList.empty() ? 0 :
+        std::clamp(fileBrowserCursor, 0, static_cast<int>(g_fileList.size()) - 1);
+}
+
+static void SampleSearchSetFiles(std::vector<std::string> files) {
+    g_sampleSearchAll = std::move(files);
+    fileBrowserCursor = 0;
+    g_sampleSearchEditing = false;
+    g_sampleSearchCursor = static_cast<int>(g_sampleSearchQuery.size());
+    g_pendingSamplePath.clear();
+    SampleSearchApply();
+}
+
+static void SampleSearchOpen() {
+    g_sampleSearchBeforeEdit = g_sampleSearchQuery;
+    g_sampleSearchCursor = static_cast<int>(g_sampleSearchQuery.size());
+    g_sampleSearchEditing = true;
+}
+
+static void SampleSearchFinish(bool cancel) {
+    if (cancel) g_sampleSearchQuery = g_sampleSearchBeforeEdit;
+    g_sampleSearchCursor = static_cast<int>(g_sampleSearchQuery.size());
+    g_sampleSearchEditing = false;
+    fileBrowserCursor = 0;
+    SampleSearchApply();
+}
+
+static void SampleSearchMove(int direction) {
+    g_sampleSearchCursor = std::clamp(g_sampleSearchCursor + direction, 0,
+                                     static_cast<int>(g_sampleSearchQuery.size()));
+}
+
+static void SampleSearchInsert(char c) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    const char upper = static_cast<char>(std::toupper(uc));
+    if (!std::strchr(kSampleSearchChars, upper) || upper == '\0' ||
+        g_sampleSearchQuery.size() >= kSampleSearchMax) return;
+    g_sampleSearchCursor = std::clamp(g_sampleSearchCursor, 0,
+                                     static_cast<int>(g_sampleSearchQuery.size()));
+    g_sampleSearchQuery.insert(g_sampleSearchQuery.begin() + g_sampleSearchCursor, upper);
+    ++g_sampleSearchCursor;
+    fileBrowserCursor = 0;
+    SampleSearchApply();
+}
+
+static void SampleSearchCycle(int direction) {
+    if (!direction) return;
+    g_sampleSearchCursor = std::clamp(g_sampleSearchCursor, 0,
+                                     static_cast<int>(g_sampleSearchQuery.size()));
+    constexpr int count = sizeof(kSampleSearchChars) - 1;
+    if (g_sampleSearchCursor == static_cast<int>(g_sampleSearchQuery.size())) {
+        if (g_sampleSearchQuery.size() >= kSampleSearchMax) return;
+        g_sampleSearchQuery.push_back(direction > 0 ? 'A' : 'Z');
+    } else {
+        char current = static_cast<char>(std::toupper(static_cast<unsigned char>(g_sampleSearchQuery[g_sampleSearchCursor])));
+        const char* found = std::strchr(kSampleSearchChars, current);
+        int index = found ? static_cast<int>(found - kSampleSearchChars) : 0;
+        index = (index + (direction > 0 ? 1 : -1) + count) % count;
+        g_sampleSearchQuery[g_sampleSearchCursor] = kSampleSearchChars[index];
+    }
+    fileBrowserCursor = 0;
+    SampleSearchApply();
+}
+
+static void SampleSearchBackspace() {
+    if (g_sampleSearchCursor <= 0 || g_sampleSearchQuery.empty()) return;
+    g_sampleSearchCursor = std::min(g_sampleSearchCursor, static_cast<int>(g_sampleSearchQuery.size()));
+    g_sampleSearchQuery.erase(static_cast<size_t>(--g_sampleSearchCursor), 1);
+    fileBrowserCursor = 0;
+    SampleSearchApply();
+}
+
+static bool SampleBrowserSelect() {
+    if (g_fileList.empty() || fileBrowserCursor < 0 ||
+        fileBrowserCursor >= static_cast<int>(g_fileList.size())) return false;
+    saveSlotCursor = fileBrowserCursor;
+    g_pendingSamplePath = g_fileList[fileBrowserCursor];
+    systemMenuState = 2;
+    fileBrowserCursor = 0;
+    return true;
+}
+
+static bool SampleBrowserImport(int slot) {
+    return !g_pendingSamplePath.empty() && LoadSampleToPool(slot, g_pendingSamplePath);
+}
+
 static void HandleSystemMenuInputs(int menuDir, int encoderTurn) {
     if (systemMenuState == 0) {
         // ==========================================
@@ -424,8 +532,9 @@ static void HandleSystemMenuInputs(int menuDir, int encoderTurn) {
                 else if (systemMenuCursor == 5) { targetDir = "presets";  targetExt = ".snd"; }
                 else if (systemMenuCursor == 6) { targetDir = "samples";  targetExt = ".wav"; }
 
-                g_fileList = GetFileList(targetDir, targetExt);
-                fileBrowserCursor = 0;
+                auto files = GetFileList(targetDir, targetExt);
+                if (systemMenuCursor == 6) SampleSearchSetFiles(std::move(files));
+                else { g_fileList = std::move(files); fileBrowserCursor = 0; }
                 systemMenuState = 1;
             }
             }
@@ -435,6 +544,44 @@ static void HandleSystemMenuInputs(int menuDir, int encoderTurn) {
         // ==========================================
         // SUBMENU 1: FILE BROWSER (Loading named files)
         // ==========================================
+        if (systemMenuCursor == 6) {
+            if (g_sampleSearchEditing) {
+                if (IsKeyPressed(KEY_ESCAPE)) { SampleSearchFinish(true); return; }
+                if (IsActionKeyPressed()) { SampleSearchFinish(false); return; }
+                if ((IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) && IsKeyPressed(KEY_BACKSPACE)) {
+                    SampleSearchFinish(true);
+                    return;
+                }
+                if (IsKeyPressed(KEY_LEFT)) SampleSearchMove(-1);
+                if (IsKeyPressed(KEY_RIGHT)) SampleSearchMove(1);
+                if (IsKeyPressed(KEY_BACKSPACE)) {
+                    if (g_sampleSearchCursor == 0 && g_sampleSearchQuery.empty()) {
+                        SampleSearchFinish(false);
+                        return;
+                    }
+                    SampleSearchBackspace();
+                }
+                const int change = encoderTurn != 0 ? (encoderTurn > 0 ? 1 : -1) : -menuDir;
+                if (change) SampleSearchCycle(change);
+                for (int ch = GetCharPressed(); ch > 0; ch = GetCharPressed()) {
+                    // Space remains the existing action key on the hardware.
+                    if (ch >= 33 && ch <= 126) SampleSearchInsert(static_cast<char>(ch));
+                }
+                return;
+            }
+            if (IsKeyPressed(KEY_RIGHT)) {
+                SampleSearchOpen();
+                while (GetCharPressed() > 0) {} // discard the entry key's queued text
+                return;
+            }
+            if ((IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) && IsKeyPressed(KEY_BACKSPACE)) {
+                g_sampleSearchQuery.clear();
+                g_sampleSearchCursor = 0;
+                fileBrowserCursor = 0;
+                SampleSearchApply();
+                return;
+            }
+        }
         if (!g_fileList.empty()) {
             const bool isShiftDown = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
             int step = 0;
@@ -456,9 +603,7 @@ static void HandleSystemMenuInputs(int menuDir, int encoderTurn) {
             }
             if (IsActionKeyPressed()) {
                 if (systemMenuCursor == 6) {
-                    saveSlotCursor = fileBrowserCursor;
-                    systemMenuState = 2;
-                    fileBrowserCursor = 0;
+                    SampleBrowserSelect();
                 } else {
                     std::string selectedFile = g_fileList[fileBrowserCursor];
                     const char* prevFeedback = menuFeedback;
@@ -501,10 +646,8 @@ static void HandleSystemMenuInputs(int menuDir, int encoderTurn) {
         }
         if (IsActionKeyPressed()) {
             if (systemMenuCursor == 6) {
-                std::string selectedFile = "";
-                if (saveSlotCursor >= 0 && saveSlotCursor < (int)g_fileList.size()) {
-                    selectedFile = g_fileList[saveSlotCursor];
-                    bool success = LoadSampleToPool(fileBrowserCursor, selectedFile);
+                if (!g_pendingSamplePath.empty()) {
+                    bool success = SampleBrowserImport(fileBrowserCursor);
                     if (success) menuFeedback = "SAMPLE CRUNCHED TO POOL!";
                     else         menuFeedback = "CONVERSION FAILED!";
                 } else {
@@ -770,6 +913,7 @@ static bool g_enginePopupEncWasDown = true;
 
 static int SynthMaxColForTrack(const Track& trk, int row) {
     if (trk.engineType == ENGINE_USB) return 1;
+    if (TrackIsFMPlus(trk)) return row == 1 ? 7 : 3;
     if (trk.engineType == ENGINE_SAMPLER) {
         if (row == 1) return 12;
         // The sample page ends at POS; granular-only controls belong to GRAIN.
@@ -872,6 +1016,11 @@ static void ConfirmEnginePopup() {
     }
     int leng = enginePopupCursor;
     if (leng < 0 || leng >= LOGICAL_ENGINE_COUNT) leng = LENG_DUAL_OSC;
+    if (leng >= LENG_FM_STATIC && !FMPlusTablesReady()) {
+        menuFeedback = "FM+ TABLES MISSING";
+        enginePopupOpen = false;
+        return;
+    }
     ApplyTrackLogicalEngine(selectedTrack, leng);
     ClampSynthGridForTrack(selectedTrack);
     snprintf(g_engineFeedback, sizeof(g_engineFeedback), "ENG: %s", LogicalEngineName(leng));
@@ -1415,7 +1564,7 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
 
             if (currentScreen == SCREEN_SYNTH) {
                 const Track& volTrk = tracks[selectedTrack];
-                isVolumeCol = (volTrk.engineType == ENGINE_SYNTH && synthGridCol == 3 && !TrackIsComb(volTrk)) ||
+                isVolumeCol = (volTrk.engineType == ENGINE_SYNTH && synthGridCol == 3 && !TrackIsComb(volTrk) && !TrackIsFMPlus(volTrk)) ||
                               (synthGridCol == 11) ||
                               (TrackIsComb(volTrk) && synthGridRow == 2 && synthGridCol == 3) ||
                               (volTrk.engineType == ENGINE_SAMPLER && synthGridRow == 1 && synthGridCol == 12) ||
@@ -1581,6 +1730,23 @@ static void HandleParameterEditingInput(int encoderTurn, bool encoderButton, boo
             } else if (synthGridCol == 1) {
                 if (isStepLock) EditParam(sp.masterVolume, trk.masterVolume, change, 0, 99);
                 else SetTrk(&Track::masterVolume, change, 0, 99);
+            }
+        } else if (TrackIsFMPlus(trk)) {
+            if (synthGridCol < 4) {
+                const int engine = FMPlusIndex(trk.algorithm);
+                const int param = (synthGridRow - 1) * 4 + synthGridCol;
+                if (isStepLock) EditParam(sp.fmPlus[engine][param], trk.fmPlus[engine][param], change, 0, 127);
+                else if (editAll) for (auto& target : tracks)
+                    target.fmPlus[engine][param] = std::clamp(target.fmPlus[engine][param] + change, 0, 127);
+                else trk.fmPlus[engine][param] = std::clamp(trk.fmPlus[engine][param] + change, 0, 127);
+            } else if (synthGridRow == 1) {
+                int StepParams::* const lock[] = {&StepParams::attack,&StepParams::decay,&StepParams::sustain,&StepParams::release};
+                int Track::* const control[] = {&Track::attack,&Track::decay,&Track::sustain,&Track::release};
+                const int i = synthGridCol - 4;
+                if (i >= 0 && i < 4) {
+                    if (isStepLock) EditParam(sp.*lock[i], trk.*control[i], change, 0, 99);
+                    else SetTrk(control[i], change, 0, 99);
+                }
             }
         } else if (TrackIsComb(trk)) {
             if (synthGridRow == 1) {

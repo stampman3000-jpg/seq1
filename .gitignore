@@ -10,3 +10,6 @@ obj/
 
 # Generated Python bytecode
 __pycache__/
+
+# User-supplied, firmware-derived FM+/SAW tables must stay private.
+/private/fmplus/

@@ -118,9 +118,62 @@ static const SynthBinding* SampleTopBinding(int algorithm,int col) {
     return &kSampleTop[col];
 }
 
+// Show the nominal modulator/carrier ratio without changing the stored 0..127
+// control, its P-lock, or the machine's own smoothing and frequency laws.
+static bool FMPlusFrequencyDisplay(int engine, int parameter, int value,
+                                   char* display, size_t size) {
+    const int raw = std::clamp(value, 0, 127);
+    const bool tableFrequency = (engine == 0 && (parameter == 0 || parameter == 4)) ||
+                                (engine == 1 && (parameter == 0 || parameter == 2 || parameter == 4));
+    if (tableFrequency) {
+        static const char* const ratios[] = {
+            "1/64", "1/32", "1/16", "3/32", "1/8", "5/32", "3/16", "1/4",
+            "5/16", "3/8", "7/16", "1/2", "5/8", "3/4", "7/8", "1",
+            "5/4", "3/2", "7/4", "2", "5/2", "3", "7/2", "4"
+        };
+        // The model indexes with (48 * ((raw << 16) + 0x8000)) >> 24.
+        const int index = (3 * (2 * raw + 1)) >> 5;
+        snprintf(display, size, "%s", ratios[index]);
+        return true;
+    }
+    if (engine != 2 || (parameter != 0 && parameter != 4)) return false;
+
+    // Dynamic's first frequency is linear; its second is squared. At raw 127
+    // the DSP saturates just below the nominal upper bound (2x or 4x).
+    double ratio = raw == 127 ? 2.0 : raw / 64.0;
+    if (parameter == 4) ratio *= ratio;
+    if (raw == 0) snprintf(display, size, "0");
+    else if (ratio < 0.0005) snprintf(display, size, "2E-4");
+    else if (ratio < 1.0) {
+        char valueText[16];
+        snprintf(valueText, sizeof(valueText), "%.3f", ratio);
+        // Omit the leading zero to keep the smallest 3x5 OLED cells clear.
+        snprintf(display, size, "%s", valueText[0] == '0' ? valueText + 1 : valueText);
+    } else snprintf(display, size, "%.2f", ratio);
+    return true;
+}
+
 static SynthViewParam SynthParameter(const Track& trk, const StepParams& sp,
                                     int algorithm, bool stepMode, int row, int col) {
     SynthViewParam result;
+    if (TrackIsFMPlus(trk)) {
+        if ((row == 1 || row == 2) && col >= 0 && col < 4) {
+            const int engine = FMPlusIndex(trk.algorithm);
+            const int index = (row - 1) * 4 + col;
+            const int locked = sp.fmPlus[engine][index];
+            result.value = stepMode && locked != -1 ? locked : trk.fmPlus[engine][index];
+            result.locked = stepMode && locked != -1;
+            result.shortName = result.fullName = FMPlusControlName(engine, index);
+            result.valid = true;
+            if (FMPlusFrequencyDisplay(engine, index, result.value, result.display, sizeof(result.display))) {
+                const int op = index == 0 ? 0 : (engine == 1 && index == 4) ? 2 : 1;
+                static const char* const names[] = {"OP 1 RATIO", "OP 2 RATIO", "OP 3 RATIO"};
+                result.fullName = names[op];
+            } else snprintf(result.display, sizeof(result.display), "%d", result.value);
+            return result;
+        }
+        if (row != 1 || col < 4 || col > 7) return result;
+    }
     if (trk.engineType == ENGINE_USB) {
         if (row == 1 && col == 0) {
             result.shortName = "SOURCE"; result.fullName = "USB SOURCE";
@@ -745,7 +798,7 @@ static void UsbSource(const Context& c) {
 static void Header(const Context& c) {
     // Engine, pattern queue, inspected/live step and tempo all remain visible.
     char text[40];snprintf(text,sizeof(text),"T%d",c.ui.selectedTrack+1);Draw5x5String(text,2,1,UI_VALUE);
-    const char* name=c.track.engineType==ENGINE_USB?"USB IN":TrackIsComb(c.track)?"STRING":
+    const char* name=c.track.engineType==ENGINE_USB?"USB IN":TrackIsFMPlus(c.track)?LogicalEngineName(LogicalEngineFrom(c.track.engineType,c.algorithm)):TrackIsComb(c.track)?"STRING":
         c.track.engineType==ENGINE_SAMPLER?(c.algorithm==ALGO_GRANULAR?"GRANULAR":"SAMPLER"):
         c.algorithm==ALGO_LATEX?"LATEX":c.algorithm==ALGO_PRISM?"PRISM":c.algorithm==ALGO_RUNG?"RUNG":c.algorithm==ALGO_CARRIER_MOD?"FM":c.algorithm==ALGO_PERC?"PERC":"DUAL OSC";
     Draw5x5String(name,18,1,UI_VALUE);
@@ -762,10 +815,38 @@ static void Header(const Context& c) {
     Draw3x5String("BPM",229,1,UI_LABEL);
     DrawHeaderRule();
 }
+static void FMPlusMachine(const Context& c) {
+    DrawPixelLine(181,11,181,62,UI_CHROME);
+    for (int row=1; row<=2; ++row) for (int col=0; col<4; ++col) {
+        const int x=4+col*44, y=13+(row-1)*24;
+        const auto& p=c.p(row,col);
+        Tag(c,row,col,p.shortName,x,y);
+        LockDot(c,row,col,x+20,y);
+        TextRight(p.display,x+37,y,p.locked?UI_ACTIVE:UI_VALUE);
+        DrawSlider(p.value,0,127,x,y+12,35,c.focused(row,col),false,UI_VALUE);
+    }
+    Draw3x5String("AMP",187,12,UI_LABEL);
+    DrawPixelRectLines(185,19,67,21,UI_CHROME);
+    DrawAdsrEnvelope(c.v(1,4),c.v(1,5),c.v(1,6),c.v(1,7),187,21,63,16,UI_VALUE);
+    for (int i=0;i<4;++i) {
+        const int x=185+i*17, col=4+i;
+        const auto& p=c.p(1,col);
+        static const char* const labels[]={"A","D","S","R"};
+        Tag(c,1,col,labels[i],x,42);
+        LockDot(c,1,col,x+11,42);
+        TextRight(p.display,x+15,49,p.locked?UI_ACTIVE:UI_VALUE);
+        DrawSlider(p.value,0,99,x,59,12,c.focused(1,col),false,UI_VALUE);
+    }
+    if (!FMPlusTablesReady()) {
+        DrawRectangle(3,27,174,8,UI_BG);
+        Draw3x5String("PRIVATE TABLES MISSING",4,28,UI_ACTIVE);
+    }
+}
 static void Draw(const UIState& state) {
     Context c(state);
     Header(c);
-    if(c.track.engineType==ENGINE_USB) UsbSource(c);
+    if(TrackIsFMPlus(c.track)) FMPlusMachine(c);
+    else if(c.track.engineType==ENGINE_USB) UsbSource(c);
     else if(c.track.engineType==ENGINE_SAMPLER) SampleSource(c);
     else { VoiceMachine(c);VoiceRight(c); }
     // Existing transient readout, fed from the exact binding that is edited.

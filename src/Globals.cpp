@@ -109,6 +109,22 @@ static void WriteV9TrackSoundTail(std::ofstream& file, const Track& trk) {
          << trk.bitRed << "\n" << trk.glideTime << "\n";
 }
 
+// Version 10 appends machine controls after each existing track block. Keep
+// the earlier layout intact, so versions 2..9 continue to load unchanged.
+static void WriteFMPlusControls(std::ostream& file, const Track& trk, bool steps) {
+    for (const auto& engine : trk.fmPlus) for (int value : engine) file << value << '\n';
+    if (steps) for (const Step& step : trk.steps)
+        for (const auto& engine : step.params.fmPlus) for (int value : engine) file << value << '\n';
+}
+static bool ReadFMPlusControls(std::istream& file, Track& trk, bool steps) {
+    for (auto& engine : trk.fmPlus) for (int& value : engine)
+        if (!(file >> value) || value < 0 || value > 127) return false;
+    if (steps) for (Step& step : trk.steps)
+        for (auto& engine : step.params.fmPlus) for (int& value : engine)
+            if (!(file >> value) || value < -1 || value > 127) return false;
+    return true;
+}
+
 static bool ReadStepParams(std::ifstream& file, StepParams& sp, int ver) {
     if (!(file >> sp.polyMode)) return false;
     if (!(file >> sp.morph >> sp.coarse >> sp.fine >> sp.volume)) return false;
@@ -200,7 +216,7 @@ static void ClampModSlots(ModSlot slots[3]) {
     for (int i = 0; i < 3; ++i) {
         slots[i].destType = std::clamp(slots[i].destType, 0, 2);
         slots[i].destTrack = std::clamp(slots[i].destTrack, 0, 7);
-        slots[i].destParam = std::clamp(slots[i].destParam, 0, (int)DEST_VERB_MIX);
+        slots[i].destParam = std::clamp(slots[i].destParam, 0, (int)DEST_FMPLUS_8);
         slots[i].depth = std::clamp(slots[i].depth, -99, 99);
     }
 }
@@ -470,6 +486,7 @@ static bool ReadTrackBlock(std::ifstream& file, Track& trk, int ver, int trackId
     }
     if (ver >= 9 && !(file >> trk.pitchSweepDepth >> trk.pitchSweepTime
                            >> trk.bitRed >> trk.glideTime)) return false;
+    if (ver >= 10 && !ReadFMPlusControls(file, trk, true)) return false;
     Clamp01_99(trk.pitchSweepDepth); Clamp01_99(trk.pitchSweepTime);
     Clamp01_99(trk.bitRed); Clamp01_99(trk.glideTime);
 
@@ -579,6 +596,9 @@ int saveSlotCursor = 0;
 std::string g_typingBuffer = "";
 int g_typingCursor = 0;
 std::vector<std::string> g_fileList;
+std::string g_sampleSearchQuery;
+bool g_sampleSearchEditing = false;
+int g_sampleSearchCursor = 0;
 
 // Initialize Global Performance FX states
 int perfFilterCutoff = 99;   // Start fully open (clean bypass)
@@ -1287,8 +1307,8 @@ std::string GetSlotName(const std::string& directory, int slotNum, const std::st
 
 enum class SlotSaveVerify {
     NonEmpty,   // .snd — no magic header
-    PatternV9,  // SOUNDBOY_PAT 9
-    ProjectV9   // SOUNDBOY_PRJ 9
+    PatternV10, // SOUNDBOY_PAT 10
+    ProjectV10  // SOUNDBOY_PRJ 10
 };
 
 static void RemovePathQuiet(const std::filesystem::path& path) {
@@ -1334,10 +1354,10 @@ static bool VerifySlotSaveFile(const std::string& path, SlotSaveVerify kind) {
     std::string magic;
     int ver = 0;
     if (!(check >> magic >> ver)) return false;
-    if (kind == SlotSaveVerify::PatternV9)
-        return magic == "SOUNDBOY_PAT" && ver == 9;
-    if (kind == SlotSaveVerify::ProjectV9)
-        return magic == "SOUNDBOY_PRJ" && ver == 9;
+    if (kind == SlotSaveVerify::PatternV10)
+        return magic == "SOUNDBOY_PAT" && ver == 10;
+    if (kind == SlotSaveVerify::ProjectV10)
+        return magic == "SOUNDBOY_PRJ" && ver == 10;
     return false;
 }
 
@@ -1414,6 +1434,7 @@ bool SaveSoundPreset(int trackIdx, int slot, const std::string& filename) {
              << trk.fxCombDamp << "\n" << trk.fxCombDrive << "\n" << trk.fxCombMix << "\n";
         WriteV8TrackFxTail(file, trk);
         WriteV9TrackSoundTail(file, trk);
+        WriteFMPlusControls(file, trk, false);
 
         file.flush();
         if (!file.good()) {
@@ -1500,6 +1521,7 @@ bool LoadSoundPreset(int trackIdx, const std::string& filename) {
                             >> trk.fxVerbDecay >> trk.fxVerbDamp >> trk.fxVerbDiffuse >> trk.fxVerbMix)) return false;
     // Old sound presets historically left these four fields unchanged.
     if (hasMore() && !(file >> trk.pitchSweepDepth >> trk.pitchSweepTime >> trk.bitRed >> trk.glideTime)) return false;
+    if (hasMore() && !ReadFMPlusControls(file, trk, false)) return false;
     if (hasMore()) return false;
     if (!ValidateTrackFields(trk)) return false;
     Clamp01_99(trk.pitchSweepDepth); Clamp01_99(trk.pitchSweepTime);
@@ -1529,7 +1551,7 @@ bool SavePattern(int patternIdx, int slot, const std::string& filename) {
         std::ofstream file(tmpPath);
         if (!file.is_open()) return false;
 
-        file << "SOUNDBOY_PAT 9\n";
+        file << "SOUNDBOY_PAT 10\n";
 
         for (int t = 0; t < 8; ++t) {
             const Track& trk = pat.tracks[t];
@@ -1603,7 +1625,8 @@ bool SavePattern(int patternIdx, int slot, const std::string& filename) {
             file << trk.trackFxType << "\n" << trk.fxCombTune << "\n" << trk.fxCombFeedback << "\n"
                  << trk.fxCombDamp << "\n" << trk.fxCombDrive << "\n" << trk.fxCombMix << "\n";
             WriteV8TrackFxTail(file, trk);
-        WriteV9TrackSoundTail(file, trk);
+            WriteV9TrackSoundTail(file, trk);
+            WriteFMPlusControls(file, trk, true);
         }
 
         file.flush();
@@ -1614,7 +1637,7 @@ bool SavePattern(int patternIdx, int slot, const std::string& filename) {
         }
     }
 
-    if (!CommitTmpSlotSave(path, SlotSaveVerify::PatternV9)) return false;
+    if (!CommitTmpSlotSave(path, SlotSaveVerify::PatternV10)) return false;
     ClearOtherSlotFiles("patterns", slot, ".pat", path);
     patterns[patternIdx] = pat;
     return true;
@@ -1632,7 +1655,7 @@ bool LoadPattern(int patternIdx, const std::string& filename) {
 
     std::string magic;
     int ver = 0;
-    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PAT" || ver < 2 || ver > 9) {
+    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PAT" || ver < 2 || ver > 10) {
         menuFeedback = "BAD FILE";
         return false;
     }
@@ -1712,7 +1735,7 @@ bool SaveProject(int slot, const std::string& filename) {
         std::ofstream file(tmpPath);
         if (!file.is_open()) return false;
 
-        file << "SOUNDBOY_PRJ 9\n";
+        file << "SOUNDBOY_PRJ 10\n";
 
         // Write the filenames of all 16 Sample Pool slots at the top of the project
         for (int i = 0; i < 16; ++i) {
@@ -1807,7 +1830,8 @@ bool SaveProject(int slot, const std::string& filename) {
                 file << trk.trackFxType << "\n" << trk.fxCombTune << "\n" << trk.fxCombFeedback << "\n"
                      << trk.fxCombDamp << "\n" << trk.fxCombDrive << "\n" << trk.fxCombMix << "\n";
                 WriteV8TrackFxTail(file, trk);
-        WriteV9TrackSoundTail(file, trk);
+                WriteV9TrackSoundTail(file, trk);
+                WriteFMPlusControls(file, trk, true);
             }
         }
 
@@ -1819,7 +1843,7 @@ bool SaveProject(int slot, const std::string& filename) {
         }
     }
 
-    if (!CommitTmpSlotSave(path, SlotSaveVerify::ProjectV9)) return false;
+    if (!CommitTmpSlotSave(path, SlotSaveVerify::ProjectV10)) return false;
     ClearOtherSlotFiles("projects", slot, ".prj", path);
     patterns[activePattern] = activeSnap;
     return true;
@@ -1835,7 +1859,7 @@ bool LoadProject(const std::string& filename) {
 
     std::string magic;
     int ver = 0;
-    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PRJ" || ver < 2 || ver > 9) {
+    if (!(file >> magic >> ver) || magic != "SOUNDBOY_PRJ" || ver < 2 || ver > 10) {
         menuFeedback = "BAD FILE";
         return false;
     }

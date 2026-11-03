@@ -93,6 +93,8 @@ static void ConfigureEngine(Track& trk, int logicalEngine) {
         case LENG_RUNG:     SetLogicalEngine(trk,LENG_RUNG); break;
         case LENG_PRISM:    SetLogicalEngine(trk,LENG_PRISM); break;
         case LENG_LATEX:    SetLogicalEngine(trk,LENG_LATEX); break;
+        case LENG_FM_STATIC: case LENG_FM_PARALLEL: case LENG_FM_DYNAMIC: case LENG_SUPER_SAW:
+            SetLogicalEngine(trk,logicalEngine); break;
     }
 }
 
@@ -123,7 +125,8 @@ int main(int argc, char** argv) {
     UIState state{SCREEN_SYNTH, 0, 0, 3, 4, 120.0, false, 0, 1, 0, 0, false,
                   activeNotes, false, 0, "", 0, 0, "", 0};
     constexpr std::array<const char*, LOGICAL_ENGINE_COUNT> names = {
-        "DUAL OSC", "FM", "SAMPLE", "GRAIN", "PERC", "COMB", "RUNG", "PRISM", "LATEX"
+        "DUAL OSC", "FM", "SAMPLE", "GRAIN", "PERC", "COMB", "RUNG", "PRISM", "LATEX",
+        "FM+ STATIC", "FM+ PARALLEL", "FM+ DYNAMIC", "SUPERWAVE SAW"
     };
     std::vector<Preview> defaults, specialCases;
     std::array<std::vector<Preview>, LOGICAL_ENGINE_COUNT> focusSheets;
@@ -156,8 +159,8 @@ int main(int argc, char** argv) {
         // Match the valid navigation grid for each engine. Synth-family engines
         // use rows 1-2, columns 0-11. Sample exposes row 1 columns 0-12 and row
         // 2 columns 0-5; Grain extends the latter through column 8.
-        const int row1Max = (engine == LENG_SAMPLE || engine == LENG_GRAIN) ? 12 : 11;
-        const int row2Max = engine == LENG_GRAIN ? 8 : engine == LENG_SAMPLE ? 5 : 11;
+        const int row1Max = engine>=LENG_FM_STATIC ? 7 : (engine == LENG_SAMPLE || engine == LENG_GRAIN) ? 12 : 11;
+        const int row2Max = engine>=LENG_FM_STATIC ? 3 : engine == LENG_GRAIN ? 8 : engine == LENG_SAMPLE ? 5 : 11;
         state.synthGridRow = 0;
         state.synthGridCol = 0;
         g_hardwareEncoderClicked = false;

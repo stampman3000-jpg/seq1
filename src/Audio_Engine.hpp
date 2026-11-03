@@ -21,6 +21,7 @@ struct MidiLiveQueue {
 
 // High-level controls to govern the real-time audio thread
 void InitAudioEngine();
+bool FMPlusTablesReady();
 void ShutdownAudioEngine();
 void PollUsbAudioDevice();          // UI thread: stop/reinit/start when SRC or USB engine changes
 void ToggleTrack8Usb();             // Shift+T on track 8
@@ -68,6 +69,7 @@ struct TrackVoiceMod {
     float engineShape = 0.0f;
     float engineMotion = 0.0f;
     bool engineMotionActive = false;
+    float fmPlus[8] = {};
     float sampStart = 0.0f;
     float granSize = 0.0f;
     float granDens = 0.0f;

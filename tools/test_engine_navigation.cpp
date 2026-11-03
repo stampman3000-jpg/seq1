@@ -116,6 +116,29 @@ int main() {
             }
         }
     }
+    for(int engine=LENG_FM_STATIC;engine<=LENG_SUPER_SAW;++engine) {
+        trk=Track{};SetLogicalEngine(trk,engine);
+        const int machine=engine-LENG_FM_STATIC;
+        for(int param=0;param<8;++param) {
+            const int row=1+param/4, col=param%4;
+            synthGridRow=row;synthGridCol=col;
+            trk.fmPlus[machine][param]=100;
+            g_hardwareEncoderClicked=false;
+            HandleParameterEditingInput(1,false,false,false,0.016f);
+            assert(trk.fmPlus[machine][param]==101);
+            g_hardwareEncoderClicked=true;
+            HandleParameterEditingInput(1,true,false,false,0.016f);
+            assert(trk.steps[0].params.fmPlus[machine][param]==102 && trk.fmPlus[machine][param]==101);
+        }
+        synthGridRow=1;synthGridCol=4;
+        trk.attack=35;g_hardwareEncoderClicked=false;
+        HandleParameterEditingInput(1,false,false,false,0.016f);assert(trk.attack==36);
+        g_hardwareEncoderClicked=true;
+        HandleParameterEditingInput(1,true,false,false,0.016f);
+        assert(trk.steps[0].params.attack==37 && trk.attack==36);
+        trk.steps[0].params.reset();
+        for(int param=0;param<8;++param) assert(trk.steps[0].params.fmPlus[machine][param]==-1);
+    }
     trk=Track{};SetLogicalEngine(trk,LENG_GRAIN);
     synthGridRow=1;synthGridCol=1;NavigateSynthGrid(1,0);
     NavigateSynthGrid(0,-1);assert(synthGridRow==2&&synthGridCol==0);

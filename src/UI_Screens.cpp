@@ -831,6 +831,74 @@ void DrawPlaceholderPage(const UIState& state) {
 
     Draw5x5String("FX SENDS", 191, 55, UI_LABEL);
 }
+// The sample browser has its own compact header so the search remains visible
+// while three results stay on screen. All coordinates are OLED pixels.
+static void DrawSampleBrowser(const UIState& state, int mx, int my, int mw) {
+    Draw5x5String("SAMPLES", mx + 7, my + 4, UI_VALUE);
+    const int queryX = mx + 81;
+    const int queryY = my + 4;
+    constexpr int visibleChars = 16;
+    const int length = static_cast<int>(g_sampleSearchQuery.size());
+    const int cursor = std::clamp(g_sampleSearchCursor, 0, length);
+
+    if (!g_sampleSearchEditing && g_sampleSearchQuery.empty()) {
+        Draw3x5String("RIGHT:SEARCH", mx + 66, queryY, UI_LABEL);
+    } else {
+        Draw3x5String("FIND:", mx + 60, queryY, UI_LABEL);
+        const int focus = g_sampleSearchEditing ? cursor : length;
+        const int first = std::max(0, focus - (visibleChars - 1));
+        for (int i = 0; i < visibleChars && first + i < length; ++i) {
+            const int x = queryX + i * 4;
+            const bool selected = g_sampleSearchEditing && first + i == cursor;
+            if (selected) DrawRectangle(x - 1, queryY - 1, 4, 7, UI_ACTIVE);
+            Draw3x5Char(g_sampleSearchQuery[first + i], x, queryY, selected ? UI_BG : UI_VALUE);
+        }
+        // At the insertion point there is no character to invert; show a caret.
+        if (g_sampleSearchEditing && cursor == length) {
+            const int x = queryX + (cursor - first) * 4;
+            DrawPixelLine(x, queryY + 5, x + 2, queryY + 5, UI_ACTIVE);
+        }
+        if (!g_sampleSearchEditing) Draw3x5String(">", mx + mw - 10, queryY, UI_LABEL);
+    }
+    DrawPixelLine(mx + 4, my + 11, mx + mw - 5, my + 11, UI_VALUE);
+
+    const auto& files = g_fileList;
+    if (files.empty()) {
+        Draw3x5String(g_sampleSearchQuery.empty() ? "NO FILES FOUND" : "NO MATCHES",
+                       mx + 38, my + 22, UI_LABEL);
+        return;
+    }
+
+    const int selectedIndex = std::clamp(state.fileBrowserCursor, 0, static_cast<int>(files.size()) - 1);
+    const int maxStart = std::max(0, static_cast<int>(files.size()) - 3);
+    const int first = std::min(std::max(0, selectedIndex - 2), maxStart);
+    const int count = std::min(3, static_cast<int>(files.size()));
+    for (int i = 0; i < count; ++i) {
+        const int index = first + i;
+        const int y = my + 15 + i * 10;
+        const bool selected = index == selectedIndex;
+        if (selected) DrawRectangle(mx + 4, y - 1, mw - 8, 8,
+                                    g_sampleSearchEditing ? UI_CHROME : UI_VALUE);
+        if (selected) Draw3x5String(">", mx + 8, y, UI_BG);
+
+        // Leave room for the scrollbar and keep both folder and filename
+        // recognizable when a deeply nested sample path is long.
+        std::string display = files[index];
+        if (display.size() > 30)
+            display = display.substr(0, 10) + "..." + display.substr(display.size() - 17);
+        Draw3x5String(display.c_str(), mx + 16, y, selected ? UI_BG : UI_VALUE);
+    }
+    if (files.size() > 3) {
+        const int x = mx + mw - 7;
+        const int y = my + 14;
+        constexpr int height = 26;
+        const int handle = std::max(4, static_cast<int>(height * 3.0f / files.size()));
+        const int offset = static_cast<int>((height - handle) * selectedIndex / (files.size() - 1));
+        DrawPixelLine(x, y, x, y + height, UI_CHROME);
+        DrawRectangle(x - 1, y + offset, 3, handle, UI_VALUE);
+    }
+}
+
         // Modal 4-state System Menu (0=Main, 1=Browser, 2=Save Slot Select, 3=Typing)
         void DrawSystemMenu(const UIState& state) {
             int mx = 48, my = 8, mw = 160, mh = 48;
@@ -878,6 +946,9 @@ void DrawPlaceholderPage(const UIState& state) {
                 }
             }
             else if (state.systemMenuState == 1) {
+                if (state.systemMenuCursor == 6) {
+                    DrawSampleBrowser(state, mx, my, mw);
+                } else {
                 // ==========================================
                 // SUBMENU 1: FILE BROWSER (Loading named files)
                 // ==========================================
@@ -969,6 +1040,7 @@ void DrawPlaceholderPage(const UIState& state) {
                             Draw3x5String(cleanName.c_str(), mx + 16, yPos, UI_VALUE);
                         }
                     }
+                }
                 }
             }
             else if (state.systemMenuState == 2) {
@@ -1071,6 +1143,8 @@ int BuildVoiceDestinations(const Track& target, int* out, int capacity) {
             if (target.algorithm == ALGO_GRANULAR) {
                 add(DEST_GRAN_SIZE); add(DEST_GRAN_DENS); add(DEST_GRAN_SCAT);
             }
+        } else if (TrackIsFMPlus(target)) {
+            for (int id=DEST_FMPLUS_1; id<=DEST_FMPLUS_8; ++id) add(id);
         } else {
             add(DEST_MORPH1); add(DEST_MORPH2); add(DEST_VOLUME2);
             if (!TrackIsComb(target)) { add(DEST_FINE1); add(DEST_FINE2); }
@@ -1096,6 +1170,8 @@ bool VoiceDestinationAvailable(const Track& target, int destination) {
 }
 
 const char* VoiceDestinationLabel(const Track& target, int destination) {
+    if (destination >= DEST_FMPLUS_1 && destination <= DEST_FMPLUS_8 && TrackIsFMPlus(target))
+        return FMPlusControlName(FMPlusIndex(target.algorithm), destination - DEST_FMPLUS_1);
     switch (destination) {
     case DEST_CUTOFF: return "CUTOFF";
     case DEST_RESONANCE: return "RES";

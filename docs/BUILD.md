@@ -106,6 +106,18 @@ Directory creation failures are currently swallowed by the application, so
 check ownership and write permissions if saving or sample browsing does not
 work.
 
+### Finding samples
+
+In **IMPORT SAMPLE TO POOL**, press **Right** to edit the search. Type letters
+and numbers on a keyboard, or use Up/Down or the encoder to choose a character
+and Left/Right to move the cursor. The list filters as you edit, ignoring case
+and matching anywhere in the folder path or filename. Press Enter or Space to
+finish editing, then select the result and a pool slot as usual. Backspace
+deletes the previous character; Shift+Backspace cancels the current search
+edit. In the result list, Shift+Backspace clears the filter, while the existing
+Shift+Up/Down letter-group jumps still work. The filter is remembered when
+you reopen sample import during the same session.
+
 ## Audio modes
 
 Normal playback opens a stereo float output device. It first requests:

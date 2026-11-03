@@ -120,6 +120,9 @@ extern int saveSlotCursor;        // Index of selected slot in save selector (0.
 extern std::string g_typingBuffer;
 extern int g_typingCursor;
 extern std::vector<std::string> g_fileList;
+extern std::string g_sampleSearchQuery;
+extern bool g_sampleSearchEditing;
+extern int g_sampleSearchCursor;
 
 // Global Performance FX (LIVE tab) variables
 extern int perfFilterCutoff;

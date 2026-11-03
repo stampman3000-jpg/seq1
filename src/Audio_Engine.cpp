@@ -7,6 +7,8 @@
 #include "Prism_Engine.hpp"
 #include "Track_Insert_FX.hpp"
 #include "Latex_Engine.hpp"
+#include "FMPlus_Player.hpp"
+#include "FMPlus_Tables.hpp"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -74,6 +76,10 @@ static int g_usbPreviousAlgo = ALGO_PARALLEL;
 static ma_uint32 g_audioPeriodFrames = 256;
 
 double g_sampleRate = 48000.0;
+static FMPlus::Tables g_fmPlusTables;
+static FMPlus::ResamplerKernel g_fmPlusKernel;
+static bool g_fmPlusTablesReady = false;
+bool FMPlusTablesReady() { return g_fmPlusTablesReady; }
 
 // --- MASTER PERFORMANCE FX DSP STATES ---
 #define STUTTER_BUF_SIZE 176400 // 4 seconds of stereo buffer at 44.1kHz
@@ -392,6 +398,10 @@ static void AccumulateTrackVoiceMods() {
                 TrackVoiceMod& d = g_trackVoiceMod[m.destTrack];
                 float modVal = lfoVal[L] * (m.depth / 99.0f);
                 float scaled99 = modVal * 99.0f;
+                if (m.destParam >= DEST_FMPLUS_1 && m.destParam <= DEST_FMPLUS_8) {
+                    d.fmPlus[m.destParam - DEST_FMPLUS_1] += modVal * 127.0f;
+                    continue;
+                }
                 switch (m.destParam) {
                     case DEST_CUTOFF:     d.cutoff += scaled99; break;
                     case DEST_RESONANCE:  d.res += scaled99; break;
@@ -442,6 +452,8 @@ float VolumeCurve(float value0to99) {
     return g_volCurveLUT[idx] + frac * (g_volCurveLUT[idxNext] - g_volCurveLUT[idx]);
 }
 struct SynthVoice {
+    FMPlus::Player fmPlus;
+    float fmPlusDrive = 0.0f;
     bool choking = false;
     float chokeVolume = 1.0f;
     
@@ -673,6 +685,7 @@ struct SynthVoice {
             }
 
             // --- NORMAL DETACHED TRIGGER ---
+            fmPlus.trigger();
             // Retriggering a voice that is still sounding must not slam its
             // state to zero. Every zeroed variable below is a step change in
             // the output, and ratchets and voice stealing hit this path
@@ -688,6 +701,7 @@ struct SynthVoice {
             stage1 = ENV1_ATTACK;
             stage2 = ENV2_ATTACK;
             if (!wasSounding) {
+                fmPlusDrive = 0.0f;
                 lastModOutput = 0.0f; // Flush feedback buffer on note trigger
                 percMetalPhase = 0.0f;
                 percBodyHistory = 0.0f;
@@ -941,14 +955,22 @@ struct SynthVoice {
         const bool isRung = (algo == ALGO_RUNG);
         const bool isPrism = (algo == ALGO_PRISM);
         const bool isLatex = (algo == ALGO_LATEX);
+        const bool isFMPlus = IsFMPlusAlgorithm(algo);
         const bool isFmFamily = (algo == ALGO_CARRIER_MOD || isPerc);
+        if (isFMPlus) {
+            // These machines use only the visible amp envelope. Do not keep
+            // an inaudible voice running because of a previous engine's
+            // hidden second-envelope or noise settings.
+            stage2 = ENV2_IDLE;
+            noiseStage = NOISE_IDLE;
+        }
 
         // Dual-osc AN from fmFeedback; FM keeps only a whisper of grit so FB
         // stays feedback and the core stays DX/TX-clean rather than crushed.
         int analogVal = GetParam(sp.fmFeedback, trk.fmFeedback);
         float analogAmount = 0.0f;
         if (algo == ALGO_PARALLEL) analogAmount = analogVal / 99.0f;
-        else if (!isComb && !isRung && !isPrism && !isLatex) analogAmount = 0.08f;
+        else if (!isComb && !isRung && !isPrism && !isLatex && !isFMPlus) analogAmount = 0.08f;
         if (algo == ALGO_PARALLEL && modEngineShapeOffset != 0.0f)
             analogAmount = std::clamp(float(analogVal) + modEngineShapeOffset, 0.0f, 99.0f) / 99.0f;
         const bool applyPitchSlop = (algo == ALGO_PARALLEL && analogAmount > 0.0f);
@@ -959,7 +981,7 @@ struct SynthVoice {
         float targetMorph2 = std::clamp(GetParam(sp.morph2, trk.morph2) + modMorph2Offset, 0.0f, 99.0f);
         
         // Resolve Oscillator 1 targets
-        float targetVol1Val = std::clamp(GetParam(sp.volume, trk.volume) + modVol1Offset, 0.0f, 99.0f);
+        float targetVol1Val = std::clamp((isFMPlus ? 99 : GetParam(sp.volume, trk.volume)) + modVol1Offset, 0.0f, 99.0f);
         float targetVol1Gain = VolumeCurve(targetVol1Val); // Perceptual volume LUT lookup
         float targetVol1Raw  = targetVol1Val / 99.0f;       // Raw normalized 0..1 for drive coupling
 
@@ -1215,8 +1237,8 @@ struct SynthVoice {
             // offset are all resolved in this same block, so nothing about them
             // changes between samples. Running powf per sample per oscillator
             // was buying no extra accuracy, only cost.
-            float bFine1 = isComb ? 0.0f : std::clamp(GetParam(sp.fine, trk.fine) + modFine1Offset, -99.0f, 99.0f);
-            float bSemi1 = GetParam(sp.coarse, trk.coarse) + (bFine1 / 100.0f);
+            float bFine1 = (isComb || isFMPlus) ? 0.0f : std::clamp(GetParam(sp.fine, trk.fine) + modFine1Offset, -99.0f, 99.0f);
+            float bSemi1 = isFMPlus ? 0.0f : GetParam(sp.coarse, trk.coarse) + (bFine1 / 100.0f);
             pitchRatio1 = powf(2.0f, (bSemi1 + modPitchOffset) / 12.0f);
 
             float bFine2 = std::clamp(GetParam(sp.fine2, trk.fine2) + modFine2Offset, -99.0f, 99.0f);
@@ -1249,7 +1271,26 @@ struct SynthVoice {
 
         float finalSample = 0.0f;
 
-        if (isLatex) {
+        if (isFMPlus) {
+            if (g_fmPlusTablesReady) {
+                const int machine=FMPlusIndex(algo);
+                float sample=fmPlus.sample(machine,currentFreq*pitchRatio1,
+                    trk.fmPlus[machine],sp.fmPlus[machine],g_trackVoiceMod[trackIdx].fmPlus,
+                    g_fmPlusTables,g_sampleRate,g_fmPlusKernel);
+                if (machine==3) {
+                    const int drive=std::clamp(GetParam(sp.fmPlus[machine][3],trk.fmPlus[machine][3])+
+                        int(g_trackVoiceMod[trackIdx].fmPlus[3]),0,127);
+                    const float targetDrive=3.0f*drive/127.0f;
+                    fmPlusDrive+=(targetDrive-fmPlusDrive)*std::min(1.0f,250.0f/float(g_sampleRate));
+                    if(drive==0 && fmPlusDrive<0.00001f) fmPlusDrive=0.0f;
+                    if (fmPlusDrive>0.0f) {
+                        sample=sample*(1.0f+fmPlusDrive)/(1.0f+fmPlusDrive*std::abs(sample));
+                    }
+                }
+                finalSample=sample*envLevel1*smoothVol1;
+            }
+        }
+        else if (isLatex) {
             // Top ADSR shapes pickup level; bottom ADSR moves the bow. Both
             // must be nonzero to inject energy. Existing filter/noise/PD/PT,
             // velocity, choke and master paths follow below unchanged.
@@ -1711,7 +1752,7 @@ struct SynthVoice {
 
         // --- 8. PROCESS WHITE NOISE TRANSIENT ---
         float rawNoise = FastRandFloat(randomSeed) * 2.0f - 1.0f;
-        float scaledNoise = rawNoise * noiseEnvLevel * VolumeCurve(GetParam(sp.noiseVolume, trk.noiseVolume));
+        float scaledNoise = isFMPlus ? 0.0f : rawNoise * noiseEnvLevel * VolumeCurve(GetParam(sp.noiseVolume, trk.noiseVolume));
 
         // Mix noise with synthesized waves BEFORE filter stage
         float combinedSignal = finalSample + scaledNoise;
@@ -2869,6 +2910,7 @@ static bool OpenAudioDeviceOnce(bool duplex, int captureIdx, ma_uint32 rate, ma_
     // Sample rate is known after init; allocate FX before the callback can run.
     if (g_audioDevice.sampleRate != 0)
         g_sampleRate = (double)g_audioDevice.sampleRate;
+    if (g_fmPlusTablesReady) g_fmPlusKernel.prepare(g_sampleRate);
     g_audioPeriodFrames = g_audioDevice.playback.internalPeriodSizeInFrames;
     if (g_audioPeriodFrames == 0)
         g_audioPeriodFrames = period;
@@ -2961,6 +3003,12 @@ static void ReinitAudioDevice(bool duplex, int captureIdx) {
 void InitAudioEngine() {
     InitVolumeCurve();
     InitSineLut();
+    const char* privateTables=std::getenv("SOUNDBOY_FMPLUS_TABLES");
+    if (privateTables && *privateTables)
+        g_fmPlusTablesReady=FMPlus::LoadTables(privateTables,g_fmPlusTables);
+    else
+        g_fmPlusTablesReady=FMPlus::LoadTables("private/fmplus/tables.bin",g_fmPlusTables) ||
+                            FMPlus::LoadTables("../private/fmplus/tables.bin",g_fmPlusTables);
 #if defined(__linux__)
     // Prefer exclusive ALSA so Pi USB audio is not forced through PipeWire's
     // Pulse path (small quantum + 44.1→48 resample). Mac/Windows keep defaults.

@@ -133,8 +133,15 @@ int main(int argc, char** argv) {
     for (int engine=0; engine<LOGICAL_ENGINE_COUNT; ++engine) {
         SetLogicalEngine(target,engine);
         const bool synth = target.engineType == ENGINE_SYNTH;
-        assert(Has(target,DEST_ENGINE_SHAPE)==synth);
-        assert(Has(target,DEST_ENGINE_MOTION)==(synth && engine!=LENG_COMB));
+        const bool legacySynth = synth && !TrackIsFMPlus(target);
+        assert(Has(target,DEST_ENGINE_SHAPE)==legacySynth);
+        assert(Has(target,DEST_ENGINE_MOTION)==(legacySynth && engine!=LENG_COMB));
+        for(int parameter=0;parameter<8;++parameter) {
+            const int id=DEST_FMPLUS_1+parameter;
+            assert(Has(target,id)==TrackIsFMPlus(target));
+            if(TrackIsFMPlus(target))
+                assert(std::strcmp(VoiceDestinationLabel(target,id),FMPlusControlName(FMPlusIndex(target.algorithm),parameter))==0);
+        }
         if (shapeLabels[engine])
             assert(std::strcmp(VoiceDestinationLabel(target,DEST_ENGINE_SHAPE),shapeLabels[engine])==0);
         if (motionLabels[engine])

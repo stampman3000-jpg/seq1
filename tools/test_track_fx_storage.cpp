@@ -32,7 +32,7 @@ static bool MakeOlder(const std::filesystem::path& newer,
                       int targetTail, char version) {
     auto src = Lines(newer);
     if (src.empty()) return false;
-    src[0].back() = version;
+    src[0] = src[0].substr(0, src[0].find_last_of(' ') + 1) + version;
     std::vector<std::string> dst;
     size_t pos = 0;
     for (int t = 0; t < trackCount; ++t) {
@@ -144,14 +144,14 @@ int main(int argc, char** argv) {
     auto spaced = Lines("presets/slot_9_spaced.snd");
     if (!Check(spaced.size() > 25, "sound fixture size")) return 1;
     auto missing = spaced;
-    missing[missing.size()-24] = "missing sample.wav";
+    missing[missing.size()-24-32] = "missing sample.wav";
     tracks[0].morph = 7;
     if (!Check(Write("presets/missing.snd", missing) && !LoadSoundPreset(0, "missing") &&
                tracks[0].morph == 7 && g_samplePool[0].name == "a sample with spaces.wav" &&
                g_samplePool[0].pcmData == std::vector<int16_t>({1,2,3}),
                "missing sample rejects without mutation")) return 1;
     auto invalidSlot = spaced;
-    invalidSlot[invalidSlot.size()-25] = "16";
+    invalidSlot[invalidSlot.size()-25-32] = "16";
     if (!Check(Write("presets/invalid-slot.snd", invalidSlot) &&
                !LoadSoundPreset(0, "invalid-slot") && tracks[0].morph == 7,
                "invalid sample slot rejected")) return 1;
@@ -168,8 +168,14 @@ int main(int argc, char** argv) {
                "failed rename preserves destination and temp")) return 1;
     g_samplePool[0].name = "Empty"; g_samplePool[0].pcmData.clear();
 
-    if (!Check(MakeOlder("patterns/slot_0_v8.pat", "patterns/v8.pat", 8, 94, 25, 94, 21, '8') &&
-               MakeOlder("projects/slot_0_v8.prj", "projects/v8.prj", 64, 94, 25, 94, 21, '8'),
+    if (!Check(MakeOlder("patterns/slot_0_v8.pat", "patterns/v9.pat", 8, 94, 1081, 94, 25, '9') &&
+               MakeOlder("projects/slot_0_v8.prj", "projects/v9.prj", 64, 94, 1081, 94, 25, '9'),
+               "exact v9 fixtures") ||
+        !Check(LoadPattern(0, "v9") && tracks[0].pitchSweepDepth == 73 &&
+               LoadProject("v9") && patterns[1].tracks[0].glideTime == 32,
+               "v9 pattern and project compatibility")) return 1;
+    if (!Check(MakeOlder("patterns/v9.pat", "patterns/v8.pat", 8, 94, 25, 94, 21, '8') &&
+               MakeOlder("projects/v9.prj", "projects/v8.prj", 64, 94, 25, 94, 21, '8'),
                "exact v8 fixtures")) return 1;
     tracks[0] = Track{};
     if (!Check(LoadPattern(0, "v8") && NewFields(tracks[0]) && tracks[0].pitchSweepDepth == 0,
@@ -195,6 +201,7 @@ int main(int argc, char** argv) {
     tracks[0] = Track{};
     if (!Check(LoadProject("v6") && Same(patterns[1].tracks[0], TRACK_FX_TAPE), "v6 project tape/mix0/locks")) return 1;
     auto v7Sound = Lines("presets/slot_0_v8.snd");
+    v7Sound.resize(v7Sound.size() - 32);
     v7Sound.resize(v7Sound.size() - 4);
     if (!Check(Write("presets/v8.snd", v7Sound) && LoadSoundPreset(0, "v8"), "v8 sound")) return 1;
     v7Sound.resize(v7Sound.size() - 10);
@@ -303,5 +310,5 @@ int main(int argc, char** argv) {
                tracks[0].fxVerbDiffuse == 75, "reset track defaults")) return 1;
     SelectTrackFx(0, TRACK_FX_REVERB);
     if (!Check(tracks[0].trackFxType == TRACK_FX_REVERB, "selector supports reverb")) return 1;
-    std::cout << "PASS: track FX storage v9, v8/v7/v6 compatibility, sound tail, clamps, truncation\n";
+    std::cout << "PASS: track FX storage v10, v9/v8/v7/v6 compatibility, sound tail, clamps, truncation\n";
 }

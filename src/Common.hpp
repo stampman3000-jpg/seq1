@@ -85,7 +85,11 @@ enum SynthAlgo {
     ALGO_COMB,
     ALGO_RUNG,
     ALGO_PRISM,
-    ALGO_LATEX
+    ALGO_LATEX,
+    ALGO_FM_STATIC,
+    ALGO_FM_PARALLEL,
+    ALGO_FM_DYNAMIC,
+    ALGO_SUPER_SAW
 };
 
 enum SamplerAlgo {
@@ -103,9 +107,13 @@ enum LogicalEngine {
     LENG_COMB,
     LENG_RUNG,
     LENG_PRISM,
-    LENG_LATEX
+    LENG_LATEX,
+    LENG_FM_STATIC,
+    LENG_FM_PARALLEL,
+    LENG_FM_DYNAMIC,
+    LENG_SUPER_SAW
 };
-constexpr int LOGICAL_ENGINE_COUNT = 9;
+constexpr int LOGICAL_ENGINE_COUNT = 13;
 // --- STATE-VARIABLE FILTER (Andrew Simper / Cytomic SVF via Trapezoidal Integration) ---
 static inline float ApplySoftClip(float x) {
     if (x > 1.0f)  x = 1.0f;
@@ -259,7 +267,10 @@ enum ModDestination {
     DEST_VERB_DECAY,
     DEST_VERB_DAMP,
     DEST_VERB_DIFFUSE,
-    DEST_VERB_MIX
+    DEST_VERB_MIX,
+    // The eight controls are interpreted for the target FM+/SAW machine.
+    DEST_FMPLUS_1, DEST_FMPLUS_2, DEST_FMPLUS_3, DEST_FMPLUS_4,
+    DEST_FMPLUS_5, DEST_FMPLUS_6, DEST_FMPLUS_7, DEST_FMPLUS_8
 };
 
 enum TrackFxType {
@@ -290,6 +301,11 @@ struct StepParams {
     // Only parameters that can be 'locked' per step are defined here.
     // Initialize to a sentinel value (-1) to indicate "no lock" / "use track default".
     int polyMode = -1; // -1 = no lock, 0 = Mono, 1 = Poly-4
+    // Independent parameter locks for the four reference machines.
+    int fmPlus[4][8] = {
+        {-1,-1,-1,-1,-1,-1,-1,-1}, {-1,-1,-1,-1,-1,-1,-1,-1},
+        {-1,-1,-1,-1,-1,-1,-1,-1}, {-1,-1,-1,-1,-1,-1,-1,-1}
+    };
     // Synth Parameters (Page 3 Source - Wave 1)
     int morph = -1;
     int coarse = -1;
@@ -404,6 +420,7 @@ struct StepParams {
 
     void reset() {
         polyMode = -1;
+        for (auto& engine : fmPlus) for (int& value : engine) value = -1;
         morph = -1; coarse = -1; fine = -1; volume = -1; attack = -1; decay = -1; sustain = -1; release = -1;
         morph2 = -1; coarse2 = -1; fine2 = -1; volume2 = -1; attack2 = -1; decay2 = -1; sustain2 = -1; release2 = -1;
         fmFeedback = -1; noiseVolume = -1; noiseAttack = -1; noiseHold = -1; noiseDecay = -1;
@@ -459,6 +476,11 @@ struct Track {
     // Core Engine Types & Algorithm Mappings
     EngineType engineType = ENGINE_SYNTH;
     int algorithm = 0;                    // Cast to SynthAlgo or SamplerAlgo depending on engineType
+    // Raw 0..127 machine controls, saved separately for each identity.
+    int fmPlus[4][8] = {
+        {60,64,80,30,80,64,98,64}, {60,64,80,64,102,80,98,64},
+        {64,64,64,64,74,80,30,64}, {64,64,64,0,0,0,0,64}
+    };
     int polyMode = 1; // Default to Polyphonic (1)
     int swing = 0;    // 0..99; delays odd steps by up to 5 ticks
     int keyRoot = 0;  // 0=C .. 11=B (major when keyLock == 1)
@@ -615,13 +637,30 @@ inline EngineType SanitizeEngineType(int engineVal, int trackIdx) {
     return ENGINE_SYNTH;
 }
 
-// Algorithm ints are family-specific. Sampler still uses 0/1; synth 0..6.
+inline bool IsFMPlusAlgorithm(int algo) {
+    return algo >= ALGO_FM_STATIC && algo <= ALGO_SUPER_SAW;
+}
+inline int FMPlusIndex(int algo) { return algo - ALGO_FM_STATIC; }
+inline const char* FMPlusControlName(int engine, int parameter) {
+    static const char* const names[4][8] = {
+        {"1FRQ","1FIN","1ENV","1FB","2FRQ","2VOL","TONE","TUNE"},
+        {"1FRQ","1ENV","2FRQ","2ENV","3FRQ","3ENV","TONE","TUNE"},
+        {"1FRQ","1FEN","1VOL","1VEN","2FRQ","2ENV","2FB","TUNE"},
+        {"UNIL","UNIW","UNIX","DRIV","SUBX","SUB1","SUB2","TUNE"}
+    };
+    return names[std::clamp(engine,0,3)][std::clamp(parameter,0,7)];
+}
+inline bool TrackIsFMPlus(const Track& trk) {
+    return trk.engineType == ENGINE_SYNTH && IsFMPlusAlgorithm(trk.algorithm);
+}
+
+// Algorithm ints are family-specific. Sampler still uses 0/1.
 inline int SanitizeAlgorithm(EngineType et, int algo) {
     if (et == ENGINE_SAMPLER)
         return (algo == (int)ALGO_GRANULAR) ? (int)ALGO_GRANULAR : (int)ALGO_SAMPLE;
     if (et == ENGINE_USB)
         return (int)ALGO_PARALLEL;
-    if (algo == (int)ALGO_CARRIER_MOD || algo == (int)ALGO_PERC || algo == (int)ALGO_COMB || algo == (int)ALGO_RUNG || algo == (int)ALGO_PRISM || algo == (int)ALGO_LATEX)
+    if (algo == (int)ALGO_CARRIER_MOD || algo == (int)ALGO_PERC || algo == (int)ALGO_COMB || algo == (int)ALGO_RUNG || algo == (int)ALGO_PRISM || algo == (int)ALGO_LATEX || IsFMPlusAlgorithm(algo))
         return algo;
     return (int)ALGO_PARALLEL;
 }
@@ -660,6 +699,7 @@ inline int LogicalEngineFrom(EngineType et, int algo) {
     if (algo == (int)ALGO_RUNG) return LENG_RUNG;
     if (algo == (int)ALGO_PRISM) return LENG_PRISM;
     if (algo == (int)ALGO_LATEX) return LENG_LATEX;
+    if (IsFMPlusAlgorithm(algo)) return LENG_FM_STATIC + FMPlusIndex(algo);
     return LENG_DUAL_OSC;
 }
 
@@ -674,11 +714,28 @@ inline const char* LogicalEngineName(int id) {
         case LENG_RUNG:     return "RUNG";
         case LENG_PRISM:    return "PRISM";
         case LENG_LATEX:    return "LATEX";
+        case LENG_FM_STATIC:   return "FM+ STATIC";
+        case LENG_FM_PARALLEL: return "FM+ PARALLEL";
+        case LENG_FM_DYNAMIC:  return "FM+ DYNAMIC";
+        case LENG_SUPER_SAW:   return "SUPERWAVE SAW";
         default:            return "DUAL OSC";
     }
 }
 
 inline void SetLogicalEngine(Track& trk, int leng) {
+    if (leng >= LENG_FM_STATIC && leng <= LENG_SUPER_SAW) {
+        const int algo = ALGO_FM_STATIC + (leng - LENG_FM_STATIC);
+        if (trk.engineType != ENGINE_SYNTH || trk.algorithm != algo) {
+            trk.coarse=0; trk.fine=0; trk.volume=99;
+            trk.attack=0; trk.decay=65; trk.sustain=75; trk.release=25;
+            trk.noiseVolume=0; trk.pitchSweepDepth=0; trk.pitchSweepTime=0;
+            trk.glideTime=0;
+            trk.filterCutoff=99; trk.filterResonance=0; trk.filterType=0; trk.filterEnvDepth=0;
+            trk.masterVolume=99;
+        }
+        trk.engineType=ENGINE_SYNTH; trk.algorithm=algo;
+        return;
+    }
     switch (leng) {
         case LENG_LATEX:
             if (!TrackIsLatex(trk)) {
@@ -756,10 +813,10 @@ inline int ResolveTrackAlgorithm(const Track& trk, const StepParams& sp) {
         int algo = (sp.algorithm == -1) ? trk.algorithm : sp.algorithm;
         return SanitizeAlgorithm(ENGINE_SAMPLER, algo);
     }
-    if (trk.algorithm == ALGO_PERC || trk.algorithm == ALGO_COMB || trk.algorithm == ALGO_RUNG || trk.algorithm == ALGO_PRISM || trk.algorithm == ALGO_LATEX)
+    if (trk.algorithm == ALGO_PERC || trk.algorithm == ALGO_COMB || trk.algorithm == ALGO_RUNG || trk.algorithm == ALGO_PRISM || trk.algorithm == ALGO_LATEX || IsFMPlusAlgorithm(trk.algorithm))
         return trk.algorithm;
     int algo = (sp.algorithm == -1) ? trk.algorithm : sp.algorithm;
-    if (algo == ALGO_PERC || algo == ALGO_COMB || algo == ALGO_RUNG || algo == ALGO_PRISM || algo == ALGO_LATEX)
+    if (algo == ALGO_PERC || algo == ALGO_COMB || algo == ALGO_RUNG || algo == ALGO_PRISM || algo == ALGO_LATEX || IsFMPlusAlgorithm(algo))
         return trk.algorithm;
     return SanitizeAlgorithm(ENGINE_SYNTH, algo);
 }

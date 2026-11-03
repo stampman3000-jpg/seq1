@@ -41,7 +41,7 @@ int main() {
     g_samplePool[0].name="LONG_SAMPLE_NAME_FOR_EDGE_CHECK";
     g_samplePool[0].pcmData.resize(32000,100);
     g_samplePool[0].visualPeaks.fill(8);
-    constexpr int counts[]={24,24,18,20,24,24,24,24,24};
+    constexpr int counts[]={24,24,18,20,24,24,24,24,24,12,12,12,12};
     int tested=0;
     for(int engine=0;engine<LOGICAL_ENGINE_COUNT;++engine) {
         tracks[0]=Track{};SetLogicalEngine(tracks[0],engine);
@@ -53,12 +53,14 @@ int main() {
             EngineUi::Context plain(state);
             if(!plain.p(row,col).valid) continue;
             ++count;
-            const EngineUi::SynthBinding* binding;
+            const bool machineControl=TrackIsFMPlus(track) && col<4;
+            const EngineUi::SynthBinding* binding=nullptr;
             if(sample) binding=row==1?EngineUi::SampleTopBinding(plain.algorithm,col):col==0?(plain.algorithm==ALGO_GRANULAR?&EngineUi::kGrainDirection:&EngineUi::kSampleTop[0]):&EngineUi::kSampleBottom[col];
             else if(TrackIsComb(track)) binding=row==1?&EngineUi::kStringTop[col]:&EngineUi::kStringBottom[col];
-            else binding=row==1?&EngineUi::kVoiceTop[col]:&EngineUi::kVoiceBottom[col];
+            else if(!machineControl) binding=row==1?&EngineUi::kVoiceTop[col]:&EngineUi::kVoiceBottom[col];
             int value=47;
-            if(binding->step==&StepParams::algorithm) value=track.algorithm;
+            if(machineControl) { /* all eight controls accept 0..127 */ }
+            else if(binding->step==&StepParams::algorithm) value=track.algorithm;
             else if(binding->step==&StepParams::sampleLoop) value=1;
             else if(binding->step==&StepParams::grainDirection) value=2;
             else if(binding->step==&StepParams::sampleSlot) value=0;
@@ -70,13 +72,19 @@ int main() {
             CpuClearBackground(UI_BG);UiBeginFocusCapture();DrawSynthScreen(state);
             std::array<Color,OLED_WIDTH*OLED_HEIGHT> baseline;
             std::copy(std::begin(g_oledCPUPixels),std::end(g_oledCPUPixels),baseline.begin());
-            sp.*(binding->step)=value;
+            if(machineControl) sp.fmPlus[FMPlusIndex(track.algorithm)][(row-1)*4+col]=value;
+            else sp.*(binding->step)=value;
             EngineUi::Context locked(state);
             Require(locked.p(row,col).locked,"step lock flag missing");
             Require(locked.v(row,col)==value,"locked value did not resolve, including signed tuning");
-            Require(track.*(binding->track)==plain.v(row,col),"drawing altered a track parameter");
+            if(machineControl) Require(track.fmPlus[FMPlusIndex(track.algorithm)][(row-1)*4+col]==plain.v(row,col),"drawing altered a machine parameter");
+            else Require(track.*(binding->track)==plain.v(row,col),"drawing altered a track parameter");
             CpuClearBackground(UI_BG);UiBeginFocusCapture();DrawSynthScreen(state);
             auto [x,y]=Marker(sample,row,col);
+            if(TrackIsFMPlus(track)) {
+                if(machineControl) {x=4+col*44+20;y=13+(row-1)*24;}
+                else {x=185+(col-4)*17+11;y=42;}
+            }
             if(sample&&row==2&&col==0) {x=engine==LENG_SAMPLE?2:15;y=engine==LENG_SAMPLE?44:46;}
             if(engine==LENG_GRAIN&&row==1&&col>=1&&col<=4) {
                 const int xs[]={3,25,47,77};x=xs[col-1]+(col<=2?19:26);y=35;
